@@ -114,3 +114,129 @@ def test_main_window_and_dialogs_smoke(tmp_path, monkeypatch):
     QTimer.singleShot(150, app.quit)
     app.exec()
     win.close()
+
+
+def test_app_opens_maximized(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    import local_language_reactor.app as app_mod
+
+    created: list[MainWindow] = []
+    orig_cls = app_mod.MainWindow
+    state: dict[str, object] = {}
+
+    def _check_and_quit():
+        try:
+            QApplication.processEvents()
+            if created:
+                win = created[0]
+                state["maximized"] = win.isMaximized()
+                state["normal_size"] = (win.normalGeometry().width(), win.normalGeometry().height())
+                win.close()
+        finally:
+            inst = QApplication.instance()
+            if inst is not None:
+                inst.quit()
+
+    def _capture_window(*args, **kwargs):
+        win = orig_cls(*args, **kwargs)
+        created.append(win)
+        QTimer.singleShot(50, _check_and_quit)
+        return win
+
+    monkeypatch.setattr(app_mod, "MainWindow", _capture_window)
+
+    rc = app_mod.main(["local-language-reactor"])
+    assert rc == 0
+    assert state.get("maximized") is True
+    assert state.get("normal_size") == (1320, 780)
+
+
+def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    app = QApplication.instance() or QApplication([])
+
+    win = MainWindow()
+    win.show()
+    win.activateWindow()
+    QApplication.processEvents()
+
+    assert win._sidebar.isVisible()
+    assert win.settings.show_sidebar is True
+    assert win._btn_sidebar.text() == "◫ 侧边栏: 开"
+    assert win._btn_sidebar.property("active") == "true"
+
+    # Sidebar header close button hides sidebar
+    win._sidebar._btn_close.click()
+    QApplication.processEvents()
+    assert not win._sidebar.isVisible()
+    assert win.settings.show_sidebar is False
+    assert win._btn_sidebar.text() == "◫ 侧边栏: 关"
+    assert win._btn_sidebar.property("active") == "false"
+
+    # Control bar button reopens sidebar
+    win._btn_sidebar.click()
+    QApplication.processEvents()
+    assert win._sidebar.isVisible()
+    assert win.settings.show_sidebar is True
+    assert win._btn_sidebar.text() == "◫ 侧边栏: 开"
+
+    # Shortcut T toggles sidebar closed and open when focus is not in text input
+    t_evt = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    assert win.eventFilter(win, t_evt) is True
+    QApplication.processEvents()
+    assert not win._sidebar.isVisible()
+    assert win.settings.show_sidebar is False
+
+    # Settings dialog syncs when opened after toggling
+    win.open_settings_dialog(0)
+    assert win._settings_dialog._chk_sb.isChecked() is False
+    win._settings_dialog.close()
+    win.activateWindow()
+    QApplication.processEvents()
+
+    t_evt2 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    assert win.eventFilter(win, t_evt2) is True
+    QApplication.processEvents()
+    assert win._sidebar.isVisible()
+    assert win.settings.show_sidebar is True
+
+    # Re-opening settings dialog reflects synced state
+    win.open_settings_dialog(0)
+    assert win._settings_dialog._chk_sb.isChecked() is True
+    win._settings_dialog.close()
+    win.activateWindow()
+    QApplication.processEvents()
+
+    # Shortcut T does not hijack typing while sidebar search input has focus
+    win._sidebar._search_edit.setFocus()
+    QApplication.processEvents()
+    t_in_search = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    win.eventFilter(win._sidebar._search_edit, t_in_search)
+    QApplication.processEvents()
+    assert win._sidebar.isVisible()
+
+    # Fullscreen hides sidebar initially, allows T toggle inside fullscreen, and restores preference on exit
+    win._btn_fs.setFocus()
+    QApplication.processEvents()
+    win.toggle_fullscreen()
+    QApplication.processEvents()
+    assert win._is_fullscreen is True
+    assert not win._sidebar.isVisible()
+    assert win._btn_sidebar.text() == "◫ 侧边栏: 关"
+
+    t_fs = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+    assert win.eventFilter(win, t_fs) is True
+    QApplication.processEvents()
+    assert win._sidebar.isVisible()
+    assert win._btn_sidebar.text() == "◫ 侧边栏: 开"
+    assert win.settings.show_sidebar is True
+
+    win.toggle_fullscreen()
+    QApplication.processEvents()
+    assert win._is_fullscreen is False
+    assert win._sidebar.isVisible()
+
+    QTimer.singleShot(50, app.quit)
+    app.exec()
+    win.close()

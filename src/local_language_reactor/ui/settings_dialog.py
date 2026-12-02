@@ -138,7 +138,7 @@ class SettingsVocabDialog(QDialog):
         f2.addRow("快捷切句：", self._chk_shortcuts)
         lay.addWidget(g2)
 
-        g3 = QGroupBox("在线字幕搜索 API 密钥（可选，不填也可使用迅雷/射手指纹及 ASSRT）")
+        g3 = QGroupBox("在线字幕搜索 API 密钥（可选，不填也可使用 OpenSubtitles / 迅雷 / 射手 / YTS / ASSRT）")
         f3 = QFormLayout(g3)
         f3.setSpacing(6)
         self._edit_os_key = QLineEdit()
@@ -188,6 +188,15 @@ class SettingsVocabDialog(QDialog):
         self._edit_os_key.setText(s.opensubtitles_api_key)
         self._edit_assrt_token.setText(s.assrt_token)
         self._edit_subdl_key.setText(s.subdl_api_key)
+
+    def sync_settings(self, settings: AppSettings) -> None:
+        """Refresh UI controls from updated AppSettings without emitting change signals."""
+        self._settings = settings
+        self._loading = True
+        try:
+            self._load_settings_into_ui()
+        finally:
+            self._loading = False
 
     @staticmethod
     def _set_combo_data(combo: QComboBox, value: str) -> None:
@@ -341,6 +350,7 @@ class SettingsVocabDialog(QDialog):
             ("R", "打开单词释义卡片时，收藏 / 移出生词本"),
             ("Esc", "关闭释义卡片（若因查词暂停则自动恢复播放）；或退出全屏"),
             ("F / 双击画面", "进入 / 退出全屏播放"),
+            ("T", "打开 / 关闭右侧字幕侧边栏"),
             ("[ / ]", "快速微调字幕时间轴提前 0.1s / 延后 0.1s"),
         ]
         for k, desc in rows:

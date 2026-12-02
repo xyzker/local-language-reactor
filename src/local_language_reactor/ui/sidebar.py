@@ -294,6 +294,7 @@ class TranscriptListView(QListView):
     word_hovered = Signal(str, str, str, QRect)
     word_hover_left = Signal()
     word_clicked = Signal(str, str, str, QRect)
+    close_requested = Signal()
     user_scrolled = Signal()
 
     def __init__(self, delegate: CueItemDelegate, parent=None) -> None:
@@ -416,6 +417,7 @@ class TranscriptSidebar(QFrame):
     word_hovered = Signal(str, str, str, QRect)
     word_hover_left = Signal()
     word_clicked = Signal(str, str, str, QRect)
+    close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -473,6 +475,20 @@ class TranscriptSidebar(QFrame):
                 border-color: #38bdf8;
                 color: #7dd3fc;
             }
+            QPushButton#sbCloseBtn {
+                background-color: rgba(30, 41, 59, 0.85);
+                color: #94a3b8;
+                border: 1px solid rgba(148, 163, 184, 0.24);
+                padding: 4px 7px;
+                font-size: 11px;
+                border-radius: 6px;
+                min-width: 0px;
+            }
+            QPushButton#sbCloseBtn:hover {
+                border-color: rgba(248, 113, 113, 0.65);
+                background-color: rgba(239, 68, 68, 0.22);
+                color: #ffffff;
+            }
             QPushButton#sbCalBtn {
                 background-color: rgba(30, 41, 59, 0.85);
                 color: #cbd5e1;
@@ -507,7 +523,7 @@ class TranscriptSidebar(QFrame):
         header.setObjectName("sbHeader")
         h_lay = QHBoxLayout(header)
         h_lay.setContentsMargins(12, 10, 12, 10)
-        h_lay.setSpacing(8)
+        h_lay.setSpacing(6)
 
         logo = QLabel("LR")
         logo.setObjectName("sbLogo")
@@ -532,6 +548,12 @@ class TranscriptSidebar(QFrame):
         self._btn_enabled.setObjectName("sbSmallBtn")
         self._btn_enabled.clicked.connect(lambda: self.toggle_setting_requested.emit("enabled"))
         h_lay.addWidget(self._btn_enabled)
+
+        self._btn_close = QPushButton("✕")
+        self._btn_close.setObjectName("sbCloseBtn")
+        self._btn_close.setToolTip("关闭侧边栏 (快捷键: T)")
+        self._btn_close.clicked.connect(self.close_requested.emit)
+        h_lay.addWidget(self._btn_close)
 
         root.addWidget(header)
 

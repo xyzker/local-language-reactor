@@ -47,7 +47,7 @@ from local_language_reactor.subtitles.searcher import SubtitleSearcher, suggest_
 class SubtitleStudioDialog(QDialog):
     """Unified dialog for searching, downloading, loading, and calibrating subtitles."""
 
-    _search_finished = Signal(list, list, str)  # results, notes, error
+    _search_finished = Signal(int, list, list, str)  # seq, results, notes, error
     _download_finished = Signal(list, str)  # downloaded_paths, error
 
     subtitle_files_downloaded = Signal(list)  # list[Path]
@@ -80,6 +80,8 @@ class SubtitleStudioDialog(QDialog):
         self._get_cues = get_cues
 
         self._search_results: list[SubtitleSearchResult] = []
+        self._last_video_path: str = ""
+        self._search_seq: int = 0
         self._orig_cues: list[SubtitleCue] = []
         self._work_cues: list[SubtitleCue] = []
         self._anchor1: tuple[int, int] | None = None  # (cue_idx, target_video_ms)
@@ -109,10 +111,13 @@ class SubtitleStudioDialog(QDialog):
     def refresh_state(self) -> None:
         vp = self._get_video_path()
         if vp:
-            self._search_input.setText(suggest_search_query(vp))
+            if vp != self._last_video_path or not self._search_input.text().strip():
+                self._search_input.setText(suggest_search_query(vp))
+            self._last_video_path = vp
             self._video_hint_lbl.setText(f"当前视频: {Path(vp).name}（支持指纹精确匹配）")
             self._save_next_to_video_chk.setEnabled(True)
         else:
+            self._last_video_path = ""
             self._video_hint_lbl.setText("未加载视频（可输入电影/剧集英文名搜索下载字幕）")
             self._save_next_to_video_chk.setEnabled(False)
 
@@ -153,7 +158,7 @@ class SubtitleStudioDialog(QDialog):
         bar.addWidget(self._btn_search)
         lay.addLayout(bar)
 
-        self._search_status_lbl = QLabel("支持：迅雷字幕库指纹 + 射手指纹 + ASSRT(伪射手)，在设置中填 Key 可解锁 OpenSubtitles / SubDL")
+        self._search_status_lbl = QLabel("支持：OpenSubtitles(免Key) + 迅雷/射手指纹 + YTS-Subs + ASSRT，在设置中填 Key 可解锁 OpenSubtitles v1 / SubDL")
         self._search_status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11.5px;")
         self._search_status_lbl.setWordWrap(True)
         lay.addWidget(self._search_status_lbl)
@@ -203,16 +208,23 @@ class SubtitleStudioDialog(QDialog):
             subdl_api_key=self._settings.subdl_api_key,
         )
 
+        self._search_seq += 1
+        seq = self._search_seq
+
         def _worker() -> None:
             try:
                 results, notes = searcher.search(query=query, video_path=vp or None, language=lang)
-                self._search_finished.emit(results, notes, "")
+                self._search_finished.emit(seq, results, notes, "")
             except Exception as exc:
-                self._search_finished.emit([], [], str(exc))
+                self._search_finished.emit(seq, [], [], str(exc))
+            finally:
+                searcher.close()
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_search_finished(self, results: list, notes: list, error: str) -> None:
+    def _on_search_finished(self, seq: int, results: list, notes: list, error: str) -> None:
+        if seq != self._search_seq:
+            return
         self._btn_search.setEnabled(True)
         self._btn_search.setText("搜索字幕")
         self._search_results = results
@@ -234,7 +246,8 @@ class SubtitleStudioDialog(QDialog):
             detail = "；".join(notes) if notes else "无匹配结果"
             self._search_status_lbl.setText(f"未搜到匹配字幕（{detail}）。建议尝试精简英文片名或切换“全部语言”。")
         else:
-            self._search_status_lbl.setText(f"找到 {len(results)} 条字幕（{' · '.join(notes)}），双击或点击「下载并加载」。")
+            suffix = f"（{' · '.join(notes)}）" if notes else ""
+            self._search_status_lbl.setText(f"找到 {len(results)} 条字幕{suffix}，双击或点击「下载并加载」。")
 
     def _download_selected(self) -> None:
         row = self._res_table.currentRow()
@@ -266,6 +279,8 @@ class SubtitleStudioDialog(QDialog):
                 self._download_finished.emit(paths, "")
             except Exception as exc:
                 self._download_finished.emit([], str(exc))
+            finally:
+                searcher.close()
 
         threading.Thread(target=_worker, daemon=True).start()
 

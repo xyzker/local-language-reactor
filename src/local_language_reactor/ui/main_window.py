@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self._slider_dragging = False
         self._is_fullscreen = False
         self._was_maximized_before_fs = False
+        self._fs_sidebar_visible = False
         self._sub_dialog: SubtitleStudioDialog | None = None
         self._settings_dialog: SettingsVocabDialog | None = None
 
@@ -214,6 +215,7 @@ class MainWindow(QMainWindow):
         self._ctrl_bar = QFrame()
         self._ctrl_bar.setStyleSheet(
             "QFrame { background-color: #101522; border-top: 1px solid rgba(148, 163, 184, 0.18); }"
+            "QPushButton { padding: 5px 8px; }"
         )
         ctrl_lay = QVBoxLayout(self._ctrl_bar)
         ctrl_lay.setContentsMargins(12, 6, 12, 8)
@@ -232,7 +234,7 @@ class MainWindow(QMainWindow):
 
         # Buttons row
         btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
+        btn_row.setSpacing(5)
 
         self._btn_play = QPushButton("▶ 播放")
         self._btn_play.setObjectName("primaryBtn")
@@ -267,6 +269,8 @@ class MainWindow(QMainWindow):
         self._btn_sub_search = QPushButton("🔍 搜索/加载字幕")
         self._btn_sub_cal = QPushButton("⏱ 校准字幕")
         self._btn_lr_toggle = QPushButton("LR 字幕: 开")
+        self._btn_sidebar = QPushButton("◫ 侧边栏: 开")
+        self._btn_sidebar.setToolTip("打开 / 关闭右侧字幕侧边栏 (快捷键: T)")
         self._btn_vocab = QPushButton("★ 生词本")
         self._btn_settings = QPushButton("⚙ 设置")
         self._btn_fs = QPushButton("⛶ 全屏")
@@ -276,6 +280,7 @@ class MainWindow(QMainWindow):
             self._btn_sub_search,
             self._btn_sub_cal,
             self._btn_lr_toggle,
+            self._btn_sidebar,
             self._btn_vocab,
             self._btn_settings,
             self._btn_fs,
@@ -369,6 +374,7 @@ class MainWindow(QMainWindow):
         self._btn_sub_search.clicked.connect(lambda: self.open_subtitle_studio(0))
         self._btn_sub_cal.clicked.connect(lambda: self.open_subtitle_studio(2))
         self._btn_lr_toggle.clicked.connect(lambda: self._toggle_setting("enabled"))
+        self._btn_sidebar.clicked.connect(self.toggle_sidebar)
         self._btn_vocab.clicked.connect(lambda: self.open_settings_dialog(1))
         self._btn_settings.clicked.connect(lambda: self.open_settings_dialog(0))
         self._btn_fs.clicked.connect(self.toggle_fullscreen)
@@ -392,6 +398,7 @@ class MainWindow(QMainWindow):
         self._sidebar.word_hovered.connect(self._on_word_hovered)
         self._sidebar.word_hover_left.connect(self._on_word_left)
         self._sidebar.word_clicked.connect(self._on_word_clicked)
+        self._sidebar.close_requested.connect(self.toggle_sidebar)
 
         # Tooltip
         self._tooltip.hovered_changed.connect(self._on_tooltip_hover_changed)
@@ -877,11 +884,34 @@ class MainWindow(QMainWindow):
         )
 
     # -------------------- Settings & Dialogs --------------------
+    def _effective_sidebar_visible(self) -> bool:
+        return self._fs_sidebar_visible if self._is_fullscreen else self.settings.show_sidebar
+
+    def toggle_sidebar(self) -> None:
+        """Toggle transcript sidebar visibility (persisting preference outside fullscreen)."""
+        if self._is_fullscreen:
+            self._fs_sidebar_visible = not self._fs_sidebar_visible
+            self._apply_settings()
+            return
+        self._toggle_setting("show_sidebar")
+
+    @staticmethod
+    def _set_toggle_button_state(btn: QPushButton, text: str, active: bool) -> None:
+        btn.setText(text)
+        btn.setProperty("active", "true" if active else "false")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+
     def _toggle_setting(self, key: str) -> None:
+        if key == "show_sidebar" and self._is_fullscreen:
+            self.toggle_sidebar()
+            return
         if hasattr(self.settings, key):
             setattr(self.settings, key, not bool(getattr(self.settings, key)))
             self.store.save_settings(self.settings)
             self._apply_settings()
+            if self._settings_dialog is not None:
+                self._settings_dialog.sync_settings(self.settings)
 
     def _on_overlay_position_saved(self, pos) -> None:
         self.settings.subtitle_position = pos
@@ -895,13 +925,20 @@ class MainWindow(QMainWindow):
     def _apply_settings(self) -> None:
         s = self.settings
         font_family = get_font_family(s.font_family)
+        sidebar_visible = self._effective_sidebar_visible()
 
-        self._btn_lr_toggle.setText("LR 字幕: 开" if s.enabled else "LR 字幕: 关")
-        self._btn_lr_toggle.setProperty("active", "true" if s.enabled else "false")
-        self._btn_lr_toggle.style().unpolish(self._btn_lr_toggle)
-        self._btn_lr_toggle.style().polish(self._btn_lr_toggle)
+        self._set_toggle_button_state(
+            self._btn_lr_toggle,
+            "LR 字幕: 开" if s.enabled else "LR 字幕: 关",
+            s.enabled,
+        )
+        self._set_toggle_button_state(
+            self._btn_sidebar,
+            "◫ 侧边栏: 开" if sidebar_visible else "◫ 侧边栏: 关",
+            sidebar_visible,
+        )
 
-        self._sidebar.setVisible(s.show_sidebar and not self._is_fullscreen)
+        self._sidebar.setVisible(sidebar_visible)
         self._sidebar.apply_settings(
             enabled=s.enabled,
             font_family=font_family,
@@ -918,7 +955,7 @@ class MainWindow(QMainWindow):
             font_size=s.font_size,
             show_cn=s.show_line_translation,
             auto_pause=s.auto_pause_on_hover,
-            show_sidebar=s.show_sidebar,
+            show_sidebar=sidebar_visible,
             custom_pos=s.subtitle_position,
         )
         self._sync_subtitle()
@@ -1006,6 +1043,7 @@ class MainWindow(QMainWindow):
             self._settings_dialog.pronounce_word_requested.connect(lambda w: self._pronounce_text(w, ""))
             self._settings_dialog.vocab_removed.connect(self._remove_vocab_word)
         else:
+            self._settings_dialog.sync_settings(self.settings)
             self._settings_dialog._tabs.setCurrentIndex(tab_idx)
             self._settings_dialog.refresh_vocab()
 
@@ -1018,15 +1056,16 @@ class MainWindow(QMainWindow):
         if not self._is_fullscreen:
             self._was_maximized_before_fs = self.isMaximized()
             self._is_fullscreen = True
+            self._fs_sidebar_visible = False
             self.menuBar().hide()
-            self._sidebar.hide()
             self._btn_fs.setText("⛶ 退出全屏")
+            self._apply_settings()
             self.showFullScreen()
         else:
             self._is_fullscreen = False
             self.menuBar().show()
-            self._sidebar.setVisible(self.settings.show_sidebar)
             self._btn_fs.setText("⛶ 全屏")
+            self._apply_settings()
             if self._was_maximized_before_fs:
                 self.showMaximized()
             else:
@@ -1093,6 +1132,9 @@ class MainWindow(QMainWindow):
                     return True
                 elif key == Qt.Key.Key_F:
                     self.toggle_fullscreen()
+                    return True
+                elif key == Qt.Key.Key_T:
+                    self.toggle_sidebar()
                     return True
                 elif key == Qt.Key.Key_Left:
                     self._video_widget.seek_relative_sec(-5.0)
