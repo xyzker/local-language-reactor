@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.dictionary.tokenizer import tokenize_text
+from local_language_reactor.ui import enable_mouse_tracking
 
 
 class FlowLayout(QLayout):
@@ -301,6 +302,11 @@ class SubtitleOverlay(QFrame):
         box_lay.addWidget(self._cn_lbl)
 
         outer.addWidget(self._box, 0, Qt.AlignmentFlag.AlignCenter)
+        enable_mouse_tracking(self)
+
+    def is_dragging(self) -> bool:
+        """Return whether the subtitle overlay is currently being dragged."""
+        return self._dragging
 
     def _make_fonts(self) -> tuple[QFont, QFont]:
         en_font = QFont(self._font_family)
@@ -521,6 +527,7 @@ class SubtitleOverlay(QFrame):
 
             idx += 1
 
+        enable_mouse_tracking(self._en_container)
         self._flow.invalidate()
 
     def _on_word_hovered(self, lbl: WordTokenLabel) -> None:

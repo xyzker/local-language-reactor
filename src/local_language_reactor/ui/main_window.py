@@ -10,7 +10,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor, QDragEnterEvent, QDropEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QAction, QCursor, QDragEnterEvent, QDropEvent, QHoverEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -49,6 +49,7 @@ from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone
 from local_language_reactor.subtitles.extract import extract_mkv_text_subtitles
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 from local_language_reactor.subtitles.parser import SUBTITLE_EXTENSIONS, discover_local_subtitles, load_subtitle_file
+from local_language_reactor.ui import enable_mouse_tracking
 from local_language_reactor.ui.overlay import SubtitleOverlay
 from local_language_reactor.ui.settings_dialog import SettingsVocabDialog
 from local_language_reactor.ui.sidebar import TranscriptSidebar, format_timestamp
@@ -72,6 +73,7 @@ VIDEO_EXTENSIONS = {
 }
 
 FULLSCREEN_CTRL_HIDE_DELAY_MS = 3000
+FULLSCREEN_CURSOR_HIDE_DELAY_MS = 3000
 FULLSCREEN_BOTTOM_TRIGGER_PX = 14
 PLAYBACK_SAVE_INTERVAL_SEC = 5.0
 
@@ -82,6 +84,7 @@ class SeekSlider(QSlider):
     def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
         super().__init__(orientation, parent)
         self._click_seeking = False
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def _value_from_pos(self, pos: QPoint) -> int:
@@ -263,6 +266,7 @@ class MainWindow(QMainWindow):
         self._is_fullscreen = False
         self._was_maximized_before_fs = False
         self._fs_sidebar_visible = False
+        self._fs_cursor_hidden = False
         self._last_fs_mouse_global_pos: QPoint | None = None
         self._fs_pre_win32_style: int | None = None
         self._fs_pre_normal_geom: QRect | None = None
@@ -280,6 +284,10 @@ class MainWindow(QMainWindow):
         self._fs_ctrl_hide_timer = QTimer(self)
         self._fs_ctrl_hide_timer.setSingleShot(True)
         self._fs_ctrl_hide_timer.timeout.connect(self._on_fs_ctrl_hide_timeout)
+
+        self._fs_cursor_hide_timer = QTimer(self)
+        self._fs_cursor_hide_timer.setSingleShot(True)
+        self._fs_cursor_hide_timer.timeout.connect(self._on_fs_cursor_hide_timeout)
 
         self._build_ui()
         self._build_menu()
@@ -427,6 +435,8 @@ class MainWindow(QMainWindow):
 
         # Floating dictionary tooltip mounted on MainWindow so it never clips between stage and sidebar
         self._tooltip = DictionaryTooltip(self)
+        self.setMouseTracking(True)
+        enable_mouse_tracking(central)
 
     def _build_menu(self) -> None:
         mb = self.menuBar()
@@ -947,6 +957,7 @@ class MainWindow(QMainWindow):
             self._save_current_video_state(force=True, position_ms=target_ms)
         if self._is_fullscreen:
             self._fs_ctrl_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
+            self._reset_fs_cursor_hide_timer()
 
     def _on_speed_changed(self) -> None:
         spd = float(self._speed_combo.currentData() or 1.0)
@@ -1512,6 +1523,46 @@ class MainWindow(QMainWindow):
             return False
         return local_pos.y() >= central.height() - FULLSCREEN_BOTTOM_TRIGGER_PX
 
+    def _is_cursor_inside_window(self, global_pos: QPoint) -> bool:
+        if not self.isVisible():
+            return False
+        return self.rect().contains(self.mapFromGlobal(global_pos))
+
+    def _set_fullscreen_cursor_hidden(self, hidden: bool) -> None:
+        if hidden:
+            if self._fs_cursor_hidden:
+                return
+            self._fs_cursor_hidden = True
+            self.setCursor(Qt.CursorShape.BlankCursor)
+            app = QApplication.instance()
+            if app is not None:
+                app.setOverrideCursor(Qt.CursorShape.BlankCursor)
+        else:
+            if not self._fs_cursor_hidden:
+                return
+            self._fs_cursor_hidden = False
+            app = QApplication.instance()
+            if app is not None and app.overrideCursor() is not None:
+                app.restoreOverrideCursor()
+            self.unsetCursor()
+
+    def _reset_fs_cursor_hide_timer(self) -> None:
+        if self._is_fullscreen and not self._is_closing:
+            self._fs_cursor_hide_timer.start(FULLSCREEN_CURSOR_HIDE_DELAY_MS)
+
+    def _wake_fullscreen_cursor(self) -> None:
+        self._set_fullscreen_cursor_hidden(False)
+        self._reset_fs_cursor_hide_timer()
+
+    def _has_blocking_fullscreen_interaction(self) -> bool:
+        return bool(
+            self._slider_dragging
+            or self._speed_combo.view().isVisible()
+            or self._overlay.is_dragging()
+            or QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        )
+
     def _reset_fs_ctrl_hide_timer(self) -> None:
         if self._is_fullscreen:
             self._fs_ctrl_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
@@ -1531,6 +1582,7 @@ class MainWindow(QMainWindow):
         if self._last_fs_mouse_global_pos == global_pos:
             return
         self._last_fs_mouse_global_pos = global_pos
+        self._wake_fullscreen_cursor()
         if self._is_cursor_in_bottom_zone(global_pos):
             if not self._ctrl_bar.isVisible():
                 self._position_fullscreen_ctrl_bar()
@@ -1549,6 +1601,18 @@ class MainWindow(QMainWindow):
         self._last_fs_mouse_global_pos = QCursor.pos()
         self._ctrl_bar.hide()
 
+    def _on_fs_cursor_hide_timeout(self) -> None:
+        if not self._is_fullscreen or self._is_closing or not self.isActiveWindow():
+            return
+        if self._has_blocking_fullscreen_interaction():
+            self._reset_fs_cursor_hide_timer()
+            return
+        global_pos = QCursor.pos()
+        if not self._is_cursor_inside_window(global_pos):
+            return
+        self._last_fs_mouse_global_pos = global_pos
+        self._set_fullscreen_cursor_hidden(True)
+
     def toggle_fullscreen(self) -> None:
         if not self._is_fullscreen:
             self._was_maximized_before_fs = self.isMaximized()
@@ -1557,6 +1621,7 @@ class MainWindow(QMainWindow):
             self._is_fullscreen = True
             self._fs_sidebar_visible = False
             self._last_fs_mouse_global_pos = QCursor.pos()
+            self._set_fullscreen_cursor_hidden(False)
             self.menuBar().hide()
             self._btn_fs.setText("⛶ 退出全屏")
             self._main_lay.removeWidget(self._ctrl_bar)
@@ -1567,9 +1632,12 @@ class MainWindow(QMainWindow):
             self._apply_windows_non_exclusive_fullscreen()
             self._position_fullscreen_ctrl_bar()
             self._reset_fs_ctrl_hide_timer()
+            self._reset_fs_cursor_hide_timer()
         else:
             self._is_fullscreen = False
             self._fs_ctrl_hide_timer.stop()
+            self._fs_cursor_hide_timer.stop()
+            self._set_fullscreen_cursor_hidden(False)
             self._last_fs_mouse_global_pos = None
             self.menuBar().show()
             self._btn_fs.setText("⛶ 全屏")
@@ -1610,15 +1678,53 @@ class MainWindow(QMainWindow):
     def eventFilter(self, obj, event: QEvent) -> bool:
         if self._is_closing:
             return False
+        if self._fs_cursor_hidden and isinstance(obj, QWidget) and obj.window() is not self:
+            if event.type() in (
+                QEvent.Type.MouseMove,
+                QEvent.Type.HoverMove,
+                QEvent.Type.Enter,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseButtonDblClick,
+                QEvent.Type.Wheel,
+            ):
+                self._set_fullscreen_cursor_hidden(False)
+                self._fs_cursor_hide_timer.stop()
         if self._is_fullscreen:
-            if event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+            if (
+                (event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent))
+                or (event.type() == QEvent.Type.HoverMove and isinstance(event, QHoverEvent))
+            ):
                 if isinstance(obj, QWidget) and obj.window() is self:
                     self._handle_fullscreen_mouse_move(event.globalPosition().toPoint())
-            elif event.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
-                if self._ctrl_bar.isVisible() and (obj is self._ctrl_bar or self._ctrl_bar.isAncestorOf(obj)):
-                    self._reset_fs_ctrl_hide_timer()
+            elif event.type() in (
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.MouseButtonDblClick,
+                QEvent.Type.Wheel,
+            ):
+                if isinstance(obj, QWidget) and obj.window() is self:
+                    self._wake_fullscreen_cursor()
+                    if (
+                        event.type() == QEvent.Type.MouseButtonPress
+                        and self._ctrl_bar.isVisible()
+                        and (obj is self._ctrl_bar or self._ctrl_bar.isAncestorOf(obj))
+                    ):
+                        self._reset_fs_ctrl_hide_timer()
+            elif event.type() == QEvent.Type.MouseButtonRelease:
+                if isinstance(obj, QWidget) and obj.window() is self:
+                    self._reset_fs_cursor_hide_timer()
+            elif event.type() == QEvent.Type.WindowDeactivate and obj is self:
+                self._set_fullscreen_cursor_hidden(False)
+                self._fs_cursor_hide_timer.stop()
+                self._last_fs_mouse_global_pos = None
+            elif event.type() == QEvent.Type.WindowActivate and obj is self:
+                self._last_fs_mouse_global_pos = QCursor.pos()
+                self._reset_fs_cursor_hide_timer()
             elif event.type() == QEvent.Type.Leave and obj is self:
                 self._schedule_fs_ctrl_hide_if_idle()
+                if not self._is_cursor_inside_window(QCursor.pos()):
+                    self._set_fullscreen_cursor_hidden(False)
+                    self._fs_cursor_hide_timer.stop()
+                    self._last_fs_mouse_global_pos = None
 
         if event.type() == QEvent.Type.MouseButtonPress and self._tooltip_visible:
             me = event
@@ -1706,6 +1812,8 @@ class MainWindow(QMainWindow):
         self._hover_intent_timer.stop()
         self._hide_tooltip_timer.stop()
         self._fs_ctrl_hide_timer.stop()
+        self._fs_cursor_hide_timer.stop()
+        self._set_fullscreen_cursor_hidden(False)
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

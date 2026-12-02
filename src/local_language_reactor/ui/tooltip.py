@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.dictionary.service import WordEntry
+from local_language_reactor.ui import enable_mouse_tracking
 
 MAX_TOOLTIP_EXAMPLES = 2
 CARD_WIDTH = 400
@@ -252,6 +253,7 @@ class DictionaryTooltip(QFrame):
         footer_row.addStretch(1)
         footer_row.addWidget(self._hint_lbl)
         self._root_layout.addWidget(self._footer_widget)
+        enable_mouse_tracking(self)
 
     def enterEvent(self, event: QEvent) -> None:
         self.hovered_changed.emit(True)
@@ -468,6 +470,7 @@ class DictionaryTooltip(QFrame):
             lbl.setStyleSheet("color: #94a3b8; font-size: 12.5px; padding: 6px 0;")
             lbl.show()
             self._body_layout.addWidget(lbl)
+            enable_mouse_tracking(self._body_container)
             self._update_footer_labels()
             return
 
@@ -552,6 +555,7 @@ class DictionaryTooltip(QFrame):
                 card.show()
                 self._body_layout.addWidget(card)
 
+        enable_mouse_tracking(self._body_container)
         self._update_footer_labels()
 
 

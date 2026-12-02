@@ -7,7 +7,7 @@ import wave
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -534,3 +534,229 @@ def test_speaker_falls_back_to_tts_on_media_player_error(tmp_path, monkeypatch):
     spk._on_player_error(QMediaPlayer.Error.ResourceError, "audio error")
     assert spoken == [("hello", "us", 1.0)]
     spk.stop()
+
+
+def test_fullscreen_cursor_auto_hide_and_wake(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _ensure_qt_app()
+
+    class _BlockSpontaneousMouse(QObject):
+        def eventFilter(self, _obj, event):
+            if event.spontaneous() and event.type() in (
+                QEvent.Type.MouseMove,
+                QEvent.Type.HoverMove,
+                QEvent.Type.Enter,
+                QEvent.Type.Leave,
+            ):
+                return True
+            return False
+
+    blocker = _BlockSpontaneousMouse()
+    app.installEventFilter(blocker)
+    win = MainWindow()
+    try:
+        win.resize(1280, 720)
+        win.show()
+        win.activateWindow()
+        QApplication.processEvents()
+
+        win._toggle_setting("show_line_translation")
+        win._overlay.set_subtitle("Hello world!", "你好世界")
+        QApplication.processEvents()
+
+        center_local = QPoint(win._video_widget.width() // 2, win._video_widget.height() // 2)
+        center_global = win._video_widget.mapToGlobal(center_local)
+        cursor_pos = [center_global]
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: cursor_pos[0])
+
+        # Entering fullscreen keeps cursor visible initially and arms cursor idle timer
+        win.toggle_fullscreen()
+        win.activateWindow()
+        QApplication.processEvents()
+        assert win._is_fullscreen is True
+        assert win._fs_cursor_hidden is False
+        assert win._fs_cursor_hide_timer.isActive() is True
+        assert QApplication.overrideCursor() is None
+
+        # Idle timeout hides cursor everywhere via BlankCursor
+        win._on_fs_cursor_hide_timeout()
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is True
+        assert QApplication.overrideCursor() is not None
+        assert QApplication.overrideCursor().shape() == Qt.CursorShape.BlankCursor
+        assert win.cursor().shape() == Qt.CursorShape.BlankCursor
+
+        # Same-coordinate synthetic MouseMove must NOT wake hidden cursor
+        same_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(win._video_widget.mapFromGlobal(cursor_pos[0])),
+            QPointF(cursor_pos[0]),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._video_widget, same_move)
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is True
+
+        # Keyboard playback shortcuts must NOT wake hidden cursor
+        space_evt = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        win.eventFilter(win, space_evt)
+        assert win._fs_cursor_hidden is True
+
+        # Moving mouse to a new position immediately restores cursor and restarts timer
+        moved_global = center_global + QPoint(14, 10)
+        cursor_pos[0] = moved_global
+        real_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(win._video_widget.mapFromGlobal(moved_global)),
+            QPointF(moved_global),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._video_widget, real_move)
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+        assert QApplication.overrideCursor() is None
+        assert win.cursor().shape() == Qt.CursorShape.ArrowCursor
+        assert win._fs_cursor_hide_timer.isActive() is True
+
+        # Moving mouse over subtitle overlay child label also wakes hidden cursor
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is True
+        assert win._overlay._cn_lbl.hasMouseTracking() is True
+        sub_local = QPoint(max(1, win._overlay._cn_lbl.width() // 2), max(1, win._overlay._cn_lbl.height() // 2))
+        sub_global = win._overlay._cn_lbl.mapToGlobal(sub_local)
+        cursor_pos[0] = sub_global
+        sub_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(sub_local),
+            QPointF(sub_global),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._overlay._cn_lbl, sub_move)
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+        assert QApplication.overrideCursor() is None
+
+        # Wheel activity while cursor is hidden wakes cursor
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is True
+        wheel_pos = QPointF(win._video_widget.mapFromGlobal(cursor_pos[0]))
+        wheel_evt = QWheelEvent(
+            wheel_pos,
+            QPointF(cursor_pos[0]),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(win._video_widget, wheel_evt)
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+        assert QApplication.overrideCursor() is None
+
+        # Slider or subtitle drag prevents cursor hiding and restarts timer
+        win._slider_dragging = True
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is False
+        assert win._fs_cursor_hide_timer.isActive() is True
+        win._slider_dragging = False
+
+        win._overlay._dragging = True
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is False
+        assert win._fs_cursor_hide_timer.isActive() is True
+        win._overlay._dragging = False
+
+        # Cursor outside fullscreen window (e.g. second monitor) must NOT hide
+        cursor_pos[0] = QPoint(-500, -500)
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is False
+
+        # Window deactivation restores cursor; reactivation re-arms timer
+        cursor_pos[0] = center_global
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is True
+        QApplication.sendEvent(win, QEvent(QEvent.Type.WindowDeactivate))
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+        assert QApplication.overrideCursor() is None
+        assert win._fs_cursor_hide_timer.isActive() is False
+
+        QApplication.sendEvent(win, QEvent(QEvent.Type.WindowActivate))
+        QApplication.processEvents()
+        assert win._fs_cursor_hide_timer.isActive() is True
+
+        # Exiting fullscreen while cursor is hidden restores cursor and stops timer
+        win._on_fs_cursor_hide_timeout()
+        assert win._fs_cursor_hidden is True
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        assert win._is_fullscreen is False
+        assert win._fs_cursor_hidden is False
+        assert win._fs_cursor_hide_timer.isActive() is False
+        assert QApplication.overrideCursor() is None
+        assert win.cursor().shape() == Qt.CursorShape.ArrowCursor
+    finally:
+        app.removeEventFilter(blocker)
+        win.close()
+
+
+def test_fullscreen_cursor_real_timer_and_close_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setattr("local_language_reactor.ui.main_window.FULLSCREEN_CURSOR_HIDE_DELAY_MS", 40)
+    app = _ensure_qt_app()
+
+    class _BlockSpontaneousMouse(QObject):
+        def eventFilter(self, _obj, event):
+            if event.spontaneous() and event.type() in (
+                QEvent.Type.MouseMove,
+                QEvent.Type.HoverMove,
+                QEvent.Type.Enter,
+                QEvent.Type.Leave,
+            ):
+                return True
+            return False
+
+    blocker = _BlockSpontaneousMouse()
+    app.installEventFilter(blocker)
+    win = MainWindow()
+    try:
+        win.resize(1280, 720)
+        win.show()
+        win.activateWindow()
+        QApplication.processEvents()
+
+        center_global = win._video_widget.mapToGlobal(
+            QPoint(win._video_widget.width() // 2, win._video_widget.height() // 2)
+        )
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: center_global)
+
+        win.toggle_fullscreen()
+        win.activateWindow()
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not win._fs_cursor_hidden:
+            QApplication.processEvents()
+            time.sleep(0.01)
+
+        assert win._fs_cursor_hidden is True
+        assert QApplication.overrideCursor() is not None
+        assert QApplication.overrideCursor().shape() == Qt.CursorShape.BlankCursor
+
+        # Closing while hidden must restore application override cursor
+        win.close()
+        QApplication.processEvents()
+        assert win._fs_cursor_hidden is False
+        assert QApplication.overrideCursor() is None
+    finally:
+        app.removeEventFilter(blocker)
+        win.close()
