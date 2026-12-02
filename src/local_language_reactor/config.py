@@ -131,8 +131,61 @@ def normalize_subtitle_position(pos: Any) -> list[float] | None:
     ]
 
 
+def normalize_video_key(path: str | Path) -> str:
+    """Return a canonical lookup key for a video path (case-normalized on Windows)."""
+    try:
+        resolved = str(Path(path).resolve())
+    except Exception:
+        resolved = str(path)
+    return os.path.normcase(resolved)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class VideoPlaybackState:
+    """Persisted playback progress and active subtitle selection for a single video."""
+
+    video_path: str
+    position_ms: int = 0
+    duration_ms: int = 0
+    subtitle_track_id: str = ""
+    subtitle_file_path: str = ""
+    subtitle_source: str = ""
+    updated_at: float = 0.0
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None, fallback_path: str = "") -> VideoPlaybackState | None:
+        if not isinstance(raw, dict):
+            return None
+        video_path = str(raw.get("video_path") or fallback_path or "").strip()
+        if not video_path:
+            return None
+        return cls(
+            video_path=video_path,
+            position_ms=max(0, _safe_int(raw.get("position_ms"), 0)),
+            duration_ms=max(0, _safe_int(raw.get("duration_ms"), 0)),
+            subtitle_track_id=str(raw.get("subtitle_track_id") or ""),
+            subtitle_file_path=str(raw.get("subtitle_file_path") or ""),
+            subtitle_source=str(raw.get("subtitle_source") or ""),
+            updated_at=max(0.0, _safe_float(raw.get("updated_at"), 0.0)),
+        )
+
+
 class LocalStore:
-    """JSON persistence for settings, vocabulary book, and dictionary cache."""
+    """JSON persistence for settings, vocabulary book, dictionary cache, and playback history."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         self.data_dir = data_dir or get_app_data_dir()
@@ -140,6 +193,7 @@ class LocalStore:
         self.settings_path = self.data_dir / "settings.json"
         self.vocab_path = self.data_dir / "vocab.json"
         self.dict_cache_path = self.data_dir / "dict_cache.json"
+        self.history_path = self.data_dir / "playback_history.json"
         self.sub_download_dir = self.data_dir / "subtitles"
         self.sub_download_dir.mkdir(parents=True, exist_ok=True)
 
@@ -167,6 +221,38 @@ class LocalStore:
             for k in keys[: len(cache) - max_entries]:
                 cache.pop(k, None)
         self._write_json(self.dict_cache_path, cache)
+
+    def load_playback_history(self) -> dict[str, VideoPlaybackState]:
+        data = self._read_json(self.history_path, {})
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, VideoPlaybackState] = {}
+        for key, raw in data.items():
+            if not isinstance(key, str):
+                continue
+            state = VideoPlaybackState.from_dict(raw if isinstance(raw, dict) else None, fallback_path=key)
+            if state is not None:
+                out[normalize_video_key(state.video_path)] = state
+        return out
+
+    def save_playback_history(self, history: dict[str, VideoPlaybackState], max_entries: int = 500) -> None:
+        items = dict(history)
+        if len(items) > max_entries:
+            keys = sorted(items.keys(), key=lambda k: items[k].updated_at)
+            for k in keys[: len(items) - max_entries]:
+                items.pop(k, None)
+        payload = {k: asdict(v) for k, v in items.items()}
+        self._write_json(self.history_path, payload)
+
+    def get_video_state(self, video_path: str | Path) -> VideoPlaybackState | None:
+        key = normalize_video_key(video_path)
+        return self.load_playback_history().get(key)
+
+    def upsert_video_state(self, state: VideoPlaybackState, max_entries: int = 500) -> None:
+        history = self.load_playback_history()
+        key = normalize_video_key(state.video_path)
+        history[key] = state
+        self.save_playback_history(history, max_entries=max_entries)
 
     @staticmethod
     def _read_json(path: Path, default: Any) -> Any:

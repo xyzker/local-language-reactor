@@ -138,19 +138,31 @@ class MpvVideoWidget(QOpenGLWidget):
             },
         )
 
-    def load_video(self, path: str | Path) -> None:
+    def _mpv_ready(self) -> bool:
+        return not self._is_shutting_down and getattr(self.mpv, "handle", None) is not None
+
+    def load_video(self, path: str | Path, start_ms: int = 0) -> None:
+        if not self._mpv_ready():
+            return
         resolved = str(Path(path).resolve())
         self._current_path = resolved
-        self.mpv.play(resolved)
+        if start_ms > 0:
+            self.mpv.loadfile(resolved, start=f"{start_ms / 1000.0:.3f}")
+        else:
+            self.mpv.play(resolved)
         self.mpv.pause = False
 
     def is_paused(self) -> bool:
+        if not self._mpv_ready():
+            return True
         try:
             return bool(self.mpv.pause)
         except Exception:
             return True
 
     def set_paused(self, paused: bool) -> None:
+        if not self._mpv_ready():
+            return
         try:
             self.mpv.pause = bool(paused)
         except Exception:
@@ -162,6 +174,8 @@ class MpvVideoWidget(QOpenGLWidget):
         return next_state
 
     def get_position_ms(self) -> int:
+        if not self._mpv_ready():
+            return 0
         try:
             val = self.mpv.time_pos
             return max(0, int(float(val) * 1000)) if val is not None else 0
@@ -169,6 +183,8 @@ class MpvVideoWidget(QOpenGLWidget):
             return 0
 
     def get_duration_ms(self) -> int:
+        if not self._mpv_ready():
+            return 0
         try:
             val = self.mpv.duration
             return max(0, int(float(val) * 1000)) if val is not None else 0
@@ -176,6 +192,8 @@ class MpvVideoWidget(QOpenGLWidget):
             return 0
 
     def seek_ms(self, target_ms: int, exact: bool = True) -> None:
+        if not self._mpv_ready():
+            return
         sec = max(0.0, float(target_ms) / 1000.0)
         precision = "absolute+exact" if exact else "absolute"
         try:
@@ -184,24 +202,32 @@ class MpvVideoWidget(QOpenGLWidget):
             pass
 
     def seek_relative_sec(self, delta_sec: float) -> None:
+        if not self._mpv_ready():
+            return
         try:
             self.mpv.seek(float(delta_sec), "relative")
         except Exception:
             pass
 
     def set_volume(self, volume: int) -> None:
+        if not self._mpv_ready():
+            return
         try:
             self.mpv.volume = max(0, min(130, int(volume)))
         except Exception:
             pass
 
     def set_speed(self, speed: float) -> None:
+        if not self._mpv_ready():
+            return
         try:
             self.mpv.speed = max(0.25, min(3.0, float(speed)))
         except Exception:
             pass
 
     def set_native_subtitle_visible(self, visible: bool, sid: int | None = None) -> None:
+        if not self._mpv_ready():
+            return
         try:
             if sid is not None:
                 self.mpv.sid = sid
@@ -222,7 +248,8 @@ class MpvVideoWidget(QOpenGLWidget):
             except Exception:
                 pass
             self._render_ctx = None
-        try:
-            self.mpv.terminate()
-        except Exception:
-            pass
+        if getattr(self.mpv, "handle", None) is not None:
+            try:
+                self.mpv.terminate()
+            except Exception:
+                pass

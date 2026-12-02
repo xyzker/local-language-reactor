@@ -1,0 +1,536 @@
+"""Tests for click-to-seek progress bar, playback progress/subtitle persistence, and fullscreen control bar auto-hide."""
+
+from __future__ import annotations
+
+import time
+import wave
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from local_language_reactor.config import LocalStore, VideoPlaybackState, normalize_video_key
+from local_language_reactor.player.engine import MpvVideoWidget
+from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
+from local_language_reactor.ui.main_window import MainWindow
+
+
+def _ensure_qt_app() -> QApplication:
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    return QApplication.instance() or QApplication([])
+
+
+def _write_srt(path: Path, lines: list[tuple[str, str, str]]) -> Path:
+    blocks = []
+    for idx, (start, end, text) in enumerate(lines, start=1):
+        blocks.append(f"{idx}\n{start} --> {end}\n{text}\n")
+    path.write_text("\n".join(blocks), encoding="utf-8")
+    return path
+
+
+def test_playback_history_store_roundtrip_and_eviction(tmp_path):
+    store = LocalStore(data_dir=tmp_path)
+    video_a = tmp_path / "MovieA.mp4"
+    video_a.write_bytes(b"")
+
+    state_a = VideoPlaybackState(
+        video_path=str(video_a),
+        position_ms=42_500,
+        duration_ms=120_000,
+        subtitle_track_id="file:D:\\subs\\a.srt",
+        subtitle_file_path="D:\\subs\\a.srt",
+        subtitle_source="external",
+        updated_at=100.0,
+    )
+    store.upsert_video_state(state_a)
+
+    loaded = store.get_video_state(str(video_a).lower())
+    assert loaded is not None
+    assert loaded.position_ms == 42_500
+    assert loaded.duration_ms == 120_000
+    assert loaded.subtitle_file_path == "D:\\subs\\a.srt"
+    assert loaded.subtitle_source == "external"
+
+    # Eviction keeps newest updated_at entries
+    history = {}
+    for i in range(5):
+        vp = tmp_path / f"v{i}.mp4"
+        history[normalize_video_key(vp)] = VideoPlaybackState(
+            video_path=str(vp),
+            position_ms=i * 1000,
+            updated_at=float(i),
+        )
+    store.save_playback_history(history, max_entries=3)
+    reloaded = store.load_playback_history()
+    assert len(reloaded) == 3
+    assert normalize_video_key(tmp_path / "v0.mp4") not in reloaded
+    assert normalize_video_key(tmp_path / "v4.mp4") in reloaded
+
+    # Corrupt entries do not crash loader
+    store.history_path.write_text('{"bad": "not-a-dict", "good": {"position_ms": "bad"}}', encoding="utf-8")
+    safe = store.load_playback_history()
+    assert safe[normalize_video_key("good")].position_ms == 0
+
+
+def test_seek_slider_click_and_drag_to_jump(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"")
+    srt = _write_srt(
+        tmp_path / "demo.srt",
+        [
+            ("00:00:01,000", "00:00:03,000", "First line."),
+            ("00:00:58,000", "00:01:05,000", "Middle line."),
+        ],
+    )
+
+    win = MainWindow()
+    win.resize(1100, 700)
+    win.show()
+    QApplication.processEvents()
+
+    sought: list[tuple[int, bool]] = []
+    monkeypatch.setattr(win._video_widget, "load_video", lambda *_a, **_kw: None)
+    monkeypatch.setattr(win._video_widget, "seek_ms", lambda ms, exact=True: sought.append((ms, exact)))
+    monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
+
+    win.open_video_file(video)
+    win._on_video_duration(120_000)
+    QApplication.processEvents()
+
+    slider = win._seek_slider
+    assert slider.maximum() == 120_000
+
+    # Click directly at 50% of the progress bar (far from handle at 0%)
+    mid_pt = QPoint(slider.width() // 2, slider.height() // 2)
+    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=mid_pt)
+    QApplication.processEvents()
+
+    assert len(sought) == 1
+    target_ms, is_exact = sought[-1]
+    assert is_exact is True
+    assert 54_000 <= target_ms <= 66_000
+    assert win._video_pos_ms == target_ms
+    assert win._active_cue_idx == 1
+    assert "01:" in win._time_lbl.text() or "00:5" in win._time_lbl.text()
+
+    # Click at 25% and drag to 75% before releasing
+    p25 = QPoint(slider.width() // 4, slider.height() // 2)
+    p75 = QPoint((slider.width() * 3) // 4, slider.height() // 2)
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=p25)
+    assert win._slider_dragging is True
+    move_evt = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(p75),
+        QPointF(slider.mapToGlobal(p75)),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(slider, move_evt)
+    assert 82_000 <= slider.value() <= 98_000
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=p75)
+    QApplication.processEvents()
+
+    assert win._slider_dragging is False
+    assert 82_000 <= sought[-1][0] <= 98_000
+    saved = win.store.get_video_state(video)
+    assert saved is not None
+    assert saved.position_ms == sought[-1][0]
+
+    assert srt.exists()
+    win.close()
+
+
+def test_reopen_video_restores_progress_and_last_subtitle(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    video_a = tmp_path / "episode1.mp4"
+    video_b = tmp_path / "episode2.mp4"
+    video_a.write_bytes(b"")
+    video_b.write_bytes(b"")
+
+    sidecar_en = _write_srt(
+        tmp_path / "episode1.en.srt",
+        [("00:00:01,000", "00:00:04,000", "English sidecar")],
+    )
+    external_dir = tmp_path / "downloads"
+    external_dir.mkdir()
+    custom_sub = _write_srt(
+        external_dir / "custom_sub_name.srt",
+        [
+            ("00:00:01,000", "00:00:04,000", "Custom intro"),
+            ("00:00:44,000", "00:00:48,000", "Resumed subtitle line"),
+        ],
+    )
+
+    # Session 1: open video A, load non-matching external subtitle, play to 45s, switch to B, then close
+    win1 = MainWindow()
+    monkeypatch.setattr(win1._video_widget, "load_video", lambda *_a, **_kw: None)
+    monkeypatch.setattr(win1._video_widget, "get_duration_ms", lambda: 0)
+
+    win1.open_video_file(video_a)
+    assert len(win1._tracks) == 1
+    assert Path(win1._tracks[0].file_path) == sidecar_en.resolve()
+
+    assert win1.load_external_subtitle(custom_sub, source="external") is True
+    win1._on_video_duration(120_000)
+    win1._on_video_position(45_000)
+
+    # Switching to video B saves video A at 45s with custom_sub
+    win1.open_video_file(video_b)
+    win1._on_video_duration(100_000)
+    win1._on_video_position(99_000)  # Near EOF (within 2s of 100s)
+    win1.close()
+
+    # Session 2: reopen video A -> should jump to 45s and auto-load custom_sub
+    win2 = MainWindow()
+    load_calls: list[tuple[str, int]] = []
+    seek_calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        win2._video_widget,
+        "load_video",
+        lambda path, start_ms=0: load_calls.append((str(path), start_ms)),
+    )
+    monkeypatch.setattr(win2._video_widget, "seek_ms", lambda ms, exact=True: seek_calls.append((ms, exact)))
+    monkeypatch.setattr(win2._video_widget, "get_duration_ms", lambda: 0)
+    monkeypatch.setattr(win2._video_widget, "get_position_ms", lambda: 0)
+
+    win2.open_video_file(video_a)
+    assert load_calls[-1] == (str(video_a.resolve()), 45_000)
+    assert win2._video_pos_ms == 45_000
+    assert Path(win2._tracks[win2._current_track_idx].file_path) == custom_sub.resolve()
+    assert win2._active_cue_idx == 1
+    assert win2._overlay._current_en_text == "Resumed subtitle line"
+
+    # Transient 0ms tick before file-loaded must NOT clobber 45_000ms
+    win2._on_video_position(0)
+    assert win2._video_pos_ms == 45_000
+    assert win2.store.get_video_state(video_a).position_ms == 45_000
+
+    # Fallback seek on file_loaded if mpv hadn't jumped yet
+    win2._on_video_file_loaded(str(video_a.resolve()))
+    assert seek_calls[-1] == (45_000, True)
+
+    # Opening video B (saved near EOF) resets to 0
+    win2.open_video_file(video_b)
+    assert load_calls[-1] == (str(video_b.resolve()), 0)
+
+    # If external subtitle is deleted before reopen, reopen falls back cleanly without dialog
+    custom_sub.unlink()
+    warned: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warned.append(str(args)))
+    win2.open_video_file(video_a)
+    assert not warned
+    assert Path(win2._tracks[win2._current_track_idx].file_path) == sidecar_en.resolve()
+    win2.close()
+
+
+def test_startup_auto_opens_last_video_with_progress_and_subtitle(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    video = tmp_path / "lord_of_rings.mkv"
+    video.write_bytes(b"")
+    sub = _write_srt(
+        tmp_path / "mismatch_sub_name.srt",
+        [
+            ("00:00:01,000", "00:00:04,000", "Intro line"),
+            ("00:02:00,000", "00:02:06,000", "Auto opened line"),
+        ],
+    )
+
+    win1 = MainWindow()
+    monkeypatch.setattr(win1._video_widget, "load_video", lambda *_a, **_kw: None)
+    monkeypatch.setattr(win1._video_widget, "get_duration_ms", lambda: 0)
+    win1.open_video_file(video)
+    assert win1.load_external_subtitle(sub, source="external") is True
+    win1._on_video_duration(300_000)
+    win1._on_video_position(122_000)
+    win1.close()
+
+    # Reopen app with NO initial_video argument -> startup timer auto-opens last video + progress + subtitle
+    win2 = MainWindow()
+    load_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        win2._video_widget,
+        "load_video",
+        lambda path, start_ms=0: load_calls.append((str(path), start_ms)),
+    )
+    monkeypatch.setattr(win2._video_widget, "get_duration_ms", lambda: 0)
+
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and not win2._video_path:
+        QApplication.processEvents()
+        time.sleep(0.02)
+
+    assert win2._video_path == str(video.resolve())
+    assert load_calls == [(str(video.resolve()), 122_000)]
+    assert win2._video_pos_ms == 122_000
+    assert Path(win2._tracks[win2._current_track_idx].file_path) == sub.resolve()
+    assert win2._overlay._current_en_text == "Auto opened line"
+    win2.close()
+
+
+def test_reopen_video_restores_embedded_mkv_track_async(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    mkv = tmp_path / "movie.mkv"
+    mkv.write_bytes(b"")
+    _write_srt(tmp_path / "movie.en.srt", [("00:00:01,000", "00:00:02,000", "Local track")])
+
+    embedded_tracks = [
+        SubtitleTrack(
+            track_id="mkv:2",
+            title="内嵌 · Track 2 (eng)",
+            language="eng",
+            source="embedded",
+            file_path=str(mkv),
+            mpv_sid=1,
+            cues=[SubtitleCue(1000, 3000, "Embedded line 1")],
+        ),
+        SubtitleTrack(
+            track_id="mkv:3",
+            title="内嵌 · Track 3 (eng)",
+            language="eng",
+            source="embedded",
+            file_path=str(mkv),
+            mpv_sid=2,
+            cues=[SubtitleCue(1000, 3000, "Embedded line 2")],
+        ),
+    ]
+
+    win1 = MainWindow()
+    monkeypatch.setattr(win1._video_widget, "load_video", lambda *_a, **_kw: None)
+    win1.open_video_file(mkv)
+    win1._on_embedded_scan_done(str(mkv.resolve()), embedded_tracks)
+    # Switch to mkv:3
+    mkv3_idx = next(i for i, t in enumerate(win1._tracks) if t.track_id == "mkv:3")
+    win1._activate_track_index(mkv3_idx)
+    win1._on_video_duration(60_000)
+    win1._on_video_position(22_000)
+    win1.close()
+
+    # Reopen and deliver embedded scan asynchronously
+    win2 = MainWindow()
+    monkeypatch.setattr(win2._video_widget, "load_video", lambda *_a, **_kw: None)
+    win2.open_video_file(mkv)
+    assert win2._pending_restore_track_id == "mkv:3"
+    # Even before embedded scan returns, saving does not clobber mkv:3
+    win2._save_current_video_state(force=True)
+    assert win2.store.get_video_state(mkv).subtitle_track_id == "mkv:3"
+
+    win2._on_embedded_scan_done(str(mkv.resolve()), embedded_tracks)
+    assert win2._tracks[win2._current_track_idx].track_id == "mkv:3"
+    assert win2._cues[0].text == "Embedded line 2"
+    win2.close()
+
+
+def test_mpv_engine_load_video_start_ms(tmp_path):
+    _ensure_qt_app()
+    wav_path = tmp_path / "tone.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 8000 * 10)
+
+    widget = MpvVideoWidget()
+    loaded_paths: list[str] = []
+    widget.file_loaded.connect(loaded_paths.append)
+    widget.load_video(wav_path, start_ms=4500)
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not loaded_paths:
+        QApplication.processEvents()
+        time.sleep(0.02)
+
+    assert loaded_paths == [str(wav_path.resolve())]
+    assert widget.get_position_ms() >= 4200
+    widget.cleanup()
+
+
+def test_fullscreen_control_bar_auto_hide_and_bottom_reveal(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _ensure_qt_app()
+
+    class _BlockSpontaneousMouse(QObject):
+        def eventFilter(self, _obj, event):
+            if event.spontaneous() and event.type() in (QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave):
+                return True
+            return False
+
+    blocker = _BlockSpontaneousMouse()
+    app.installEventFilter(blocker)
+    win = MainWindow()
+    try:
+        win.resize(1280, 720)
+        win.show()
+        QApplication.processEvents()
+
+        central = win.centralWidget()
+        assert central is not None
+        outside_pt = QPoint(-500, -500)
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: outside_pt)
+
+        # Entering fullscreen shows only the slim seek bar overlaid at bottom without moving video or subtitles
+        normal_bar_h = win._ctrl_bar.height()
+        win._overlay.set_subtitle("Hello world", "")
+        QApplication.processEvents()
+
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        assert win._is_fullscreen is True
+        assert win._ctrl_bar.isVisible() is True
+        assert win._btn_row_widget.isVisible() is False
+        assert win._ctrl_bar.height() < normal_bar_h
+        assert win._ctrl_bar.height() <= 28
+        assert win._ctrl_bar.geometry().bottom() == central.rect().bottom()
+        assert win._fs_ctrl_hide_timer.isActive() is True
+
+        fs_video_size = win._video_widget.size()
+        fs_overlay_geom = win._overlay.geometry()
+
+        # Timeout hides control bar; video and subtitle geometry must NOT change
+        bottom_global = central.mapToGlobal(QPoint(central.width() // 2, central.height() - 6))
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: bottom_global)
+        win._on_fs_ctrl_hide_timeout()
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is False
+        assert win._video_widget.size() == fs_video_size
+        assert win._overlay.geometry() == fs_overlay_geom
+        win._handle_fullscreen_mouse_move(bottom_global)
+        assert win._ctrl_bar.isVisible() is False
+
+        # Hovering near bottom over subtitle overlay for word lookup must NOT trigger control bar
+        near_bottom_sub_pt = central.mapToGlobal(QPoint(central.width() // 2, central.height() - 28))
+        win._handle_fullscreen_mouse_move(near_bottom_sub_pt)
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is False
+
+        # Moving mouse in middle of video via real eventFilter keeps control bar hidden
+        center_stage = QPoint(win._video_widget.width() // 2, win._video_widget.height() // 2)
+        center_global = win._video_widget.mapToGlobal(center_stage)
+        move_mid = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(center_stage),
+            QPointF(center_global),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._video_widget, move_mid)
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is False
+
+        # Moving mouse down into bottom 14px edge reveals slim seek bar WITHOUT resizing video or moving subtitle
+        bottom_local_central = QPoint(central.width() // 2, central.height() - 6)
+        bottom_global2 = central.mapToGlobal(bottom_local_central)
+        bottom_stage = win._video_widget.mapFromGlobal(bottom_global2)
+        move_bottom = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(bottom_stage),
+            QPointF(bottom_global2),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._video_widget, move_bottom)
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is True
+        assert win._btn_row_widget.isVisible() is False
+        assert win._video_widget.size() == fs_video_size
+        assert win._overlay.geometry() == fs_overlay_geom
+        assert win._fs_ctrl_hide_timer.isActive() is True
+
+        # Slider drag prevents hiding on timeout
+        win._slider_dragging = True
+        win._on_fs_ctrl_hide_timeout()
+        assert win._ctrl_bar.isVisible() is True
+        win._slider_dragging = False
+
+        # Idle timeout hides control bar again
+        win._on_fs_ctrl_hide_timeout()
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is False
+
+        # Exiting fullscreen stops timer and immediately restores full control bar with buttons
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        assert win._is_fullscreen is False
+        assert win._fs_ctrl_hide_timer.isActive() is False
+        assert win._ctrl_bar.isVisible() is True
+        assert win._btn_row_widget.isVisible() is True
+        assert win.isMaximized() is False
+    finally:
+        app.removeEventFilter(blocker)
+        win.close()
+
+
+def test_fullscreen_windows_non_exclusive_rect_and_restore(tmp_path, monkeypatch):
+    import ctypes
+    import sys
+    from ctypes import wintypes
+
+    if sys.platform != "win32":
+        return
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    user32 = ctypes.windll.user32
+
+    class _MI(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    win = MainWindow()
+    win.showMaximized()
+    QApplication.processEvents()
+    initial_geom = win.geometry()
+    assert win.isMaximized() is True
+
+    win.toggle_fullscreen()
+    QApplication.processEvents()
+    hwnd = int(win.winId())
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    mi = _MI()
+    mi.cbSize = ctypes.sizeof(_MI)
+    hmon = user32.MonitorFromWindow(hwnd, 2)
+    assert user32.GetMonitorInfoW(hmon, ctypes.byref(mi))
+    mon = mi.rcMonitor
+    assert (rect.left, rect.top, rect.right, rect.bottom) == (mon.left, mon.top, mon.right, mon.bottom + 1)
+
+    win.toggle_fullscreen()
+    QApplication.processEvents()
+    assert win.isMaximized() is True
+    assert win.geometry() == initial_geom
+    win.close()
+
+
+def test_speaker_falls_back_to_tts_on_media_player_error(tmp_path, monkeypatch):
+    from PySide6.QtMultimedia import QMediaPlayer
+    from local_language_reactor.audio.speaker import PronunciationPlayer
+
+    _ensure_qt_app()
+    spk = PronunciationPlayer(tmp_path)
+    spoken: list[tuple[str, str, float]] = []
+    monkeypatch.setattr(spk, "_speak_tts", lambda text, accent, rate: spoken.append((text, accent, rate)))
+    monkeypatch.setattr(spk._player, "play", lambda: None)
+
+    seq = spk._play_seq + 1
+    spk._play_seq = seq
+    spk._current_tts_fallback = (seq, "hello", "us", 1.0)
+    spk._on_player_error(QMediaPlayer.Error.ResourceError, "audio error")
+    assert spoken == [("hello", "us", 1.0)]
+    spk.stop()

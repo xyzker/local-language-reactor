@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 from PySide6.QtCore import QObject, QUrl, Signal
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 try:
     from PySide6.QtTextToSpeech import QTextToSpeech
@@ -31,10 +31,14 @@ class PronunciationPlayer(QObject):
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
         self._play_seq = 0
+        self._current_tts_fallback: tuple[int, str, str, float] | None = None
         self._player = QMediaPlayer(self)
         self._audio_out = QAudioOutput(self)
         self._audio_out.setVolume(0.95)
         self._player.setAudioOutput(self._audio_out)
+        self._media_devices = QMediaDevices(self)
+        self._media_devices.audioOutputsChanged.connect(self._sync_audio_output)
+        self._player.errorOccurred.connect(self._on_player_error)
 
         self._tts = None
         if QTextToSpeech is not None:
@@ -54,8 +58,26 @@ class PronunciationPlayer(QObject):
         self._audio_ready.connect(self._on_audio_ready)
         self._audio_failed.connect(self._on_audio_failed)
 
+    def _sync_audio_output(self) -> None:
+        try:
+            default_dev = QMediaDevices.defaultAudioOutput()
+            if not default_dev.isNull() and self._audio_out.device() != default_dev:
+                self._audio_out.setDevice(default_dev)
+            self._audio_out.setMuted(False)
+            self._audio_out.setVolume(0.95)
+        except Exception:
+            pass
+
+    def _on_player_error(self, _err, _msg: str) -> None:
+        fb = self._current_tts_fallback
+        self._current_tts_fallback = None
+        if fb is not None and fb[0] == self._play_seq:
+            _, text, accent, rate = fb
+            self._speak_tts(text, accent, rate)
+
     def stop(self) -> None:
         self._play_seq += 1
+        self._current_tts_fallback = None
         try:
             self._player.stop()
         except Exception:
@@ -84,6 +106,8 @@ class PronunciationPlayer(QObject):
         if engine == "tts":
             self._speak_tts(clean, accent, rate)
             return
+
+        self._current_tts_fallback = (seq, clean, accent, rate)
 
         urls: list[str] = []
         if audio_url:
@@ -125,6 +149,7 @@ class PronunciationPlayer(QObject):
     def _on_audio_ready(self, seq: int, path: str, rate: float) -> None:
         if seq != self._play_seq:
             return
+        self._sync_audio_output()
         self._player.stop()
         self._player.setSource(QUrl.fromLocalFile(path))
         self._player.setPlaybackRate(rate)
@@ -133,6 +158,7 @@ class PronunciationPlayer(QObject):
     def _on_audio_failed(self, seq: int, text: str, accent: str, rate: float) -> None:
         if seq != self._play_seq:
             return
+        self._current_tts_fallback = None
         self._speak_tts(text, accent, rate)
 
     def _speak_tts(self, text: str, accent: str, rate: float) -> None:

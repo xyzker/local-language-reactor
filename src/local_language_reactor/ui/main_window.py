@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
+import time
+from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QAction, QCursor, QDragEnterEvent, QDropEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -22,13 +26,22 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QSplitter,
+    QStyle,
+    QStyleOptionSlider,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from local_language_reactor.audio.speaker import PronunciationPlayer
-from local_language_reactor.config import APP_NAME, AppSettings, LocalStore, get_font_family
+from local_language_reactor.config import (
+    APP_NAME,
+    AppSettings,
+    LocalStore,
+    VideoPlaybackState,
+    get_font_family,
+    normalize_video_key,
+)
 from local_language_reactor.dictionary.service import DictionaryService, WordEntry
 from local_language_reactor.player.controller import find_cue_index_at, find_navigation_target
 from local_language_reactor.player.engine import MpvVideoWidget
@@ -58,6 +71,84 @@ VIDEO_EXTENSIONS = {
     ".rmvb",
 }
 
+FULLSCREEN_CTRL_HIDE_DELAY_MS = 3000
+FULLSCREEN_BOTTOM_TRIGGER_PX = 14
+PLAYBACK_SAVE_INTERVAL_SEC = 5.0
+
+
+class SeekSlider(QSlider):
+    """Playback progress slider supporting click-to-jump anywhere along the bar and dragging."""
+
+    def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self._click_seeking = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _value_from_pos(self, pos: QPoint) -> int:
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self
+        )
+        handle = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self
+        )
+        is_horiz = self.orientation() == Qt.Orientation.Horizontal
+        groove_len = groove.width() if is_horiz else groove.height()
+        handle_len = handle.width() if is_horiz else handle.height()
+        coord = pos.x() if is_horiz else pos.y()
+        if groove.isValid() and groove_len > handle_len:
+            slider_min = groove.x() if is_horiz else groove.y()
+            slider_max = (groove.right() if is_horiz else groove.bottom()) - handle_len + 1
+            handle_half = handle_len // 2
+        else:
+            slider_min = 0
+            slider_max = max(1, (self.width() if is_horiz else self.height()) - 1)
+            handle_half = 0
+        span = max(1, slider_max - slider_min)
+        pixel_pos = coord - handle_half - slider_min
+        return QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), pixel_pos, span, opt.upsideDown
+        )
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
+            pos = event.position().toPoint()
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            handle = self.style().subControlRect(
+                QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self
+            )
+            if not handle.contains(pos):
+                self._click_seeking = True
+                target = self._value_from_pos(pos)
+                prev = self.value()
+                self.setSliderDown(True)
+                self.setValue(target)
+                if target == prev:
+                    self.sliderMoved.emit(target)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._click_seeking:
+            target = self._value_from_pos(event.position().toPoint())
+            self.setValue(target)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._click_seeking and event.button() == Qt.MouseButton.LeftButton:
+            self._click_seeking = False
+            target = self._value_from_pos(event.position().toPoint())
+            self.setValue(target)
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
 
 class VideoStage(QWidget):
     """Container holding MpvVideoWidget and the floating SubtitleOverlay."""
@@ -67,6 +158,7 @@ class VideoStage(QWidget):
 
     def __init__(self, video_widget: MpvVideoWidget, overlay: SubtitleOverlay, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setMouseTracking(True)
         self.video_widget = video_widget
         self.overlay = overlay
         lay = QVBoxLayout(self)
@@ -133,6 +225,7 @@ class MainWindow(QMainWindow):
 
         self.store = LocalStore()
         self.settings: AppSettings = self.store.load_settings()
+        self._playback_history: dict[str, VideoPlaybackState] = self.store.load_playback_history()
         self.vocab_list: list[dict] = self.store.load_vocab()
         self.saved_words: set[str] = {str(v.get("word", "")).lower() for v in self.vocab_list if v.get("word")}
 
@@ -143,6 +236,10 @@ class MainWindow(QMainWindow):
         self._video_path = ""
         self._video_duration_ms = 0
         self._video_pos_ms = 0
+        self._pending_resume_pos_ms = 0
+        self._pending_restore_track_id = ""
+        self._last_state_save_ts = 0.0
+        self._suppress_state_save = False
         self._tracks: list[SubtitleTrack] = []
         self._current_track_idx = -1
         self._orig_cues: list[SubtitleCue] = []
@@ -161,10 +258,14 @@ class MainWindow(QMainWindow):
         self._lookup_seq = 0
         self._tooltip_anchor_rect = QRect()
         self._hover_word_args: tuple[str, str, str, QRect] | None = None
+        self._is_closing = False
         self._slider_dragging = False
         self._is_fullscreen = False
         self._was_maximized_before_fs = False
         self._fs_sidebar_visible = False
+        self._last_fs_mouse_global_pos: QPoint | None = None
+        self._fs_pre_win32_style: int | None = None
+        self._fs_pre_normal_geom: QRect | None = None
         self._sub_dialog: SubtitleStudioDialog | None = None
         self._settings_dialog: SettingsVocabDialog | None = None
 
@@ -176,25 +277,53 @@ class MainWindow(QMainWindow):
         self._hide_tooltip_timer.setSingleShot(True)
         self._hide_tooltip_timer.timeout.connect(self._on_hide_timer_timeout)
 
+        self._fs_ctrl_hide_timer = QTimer(self)
+        self._fs_ctrl_hide_timer.setSingleShot(True)
+        self._fs_ctrl_hide_timer.timeout.connect(self._on_fs_ctrl_hide_timeout)
+
         self._build_ui()
         self._build_menu()
         self._connect_signals()
         self._apply_settings()
 
+        self._startup_video_timer = QTimer(self)
+        self._startup_video_timer.setSingleShot(True)
+
         QApplication.instance().installEventFilter(self)
 
+        startup_video = self._find_startup_video(initial_video)
+        if startup_video:
+            self._startup_video_timer.timeout.connect(lambda p=startup_video: self._open_startup_video(p))
+            self._startup_video_timer.start(120)
+
+    def _find_startup_video(self, initial_video: str) -> str:
         if initial_video and Path(initial_video).is_file():
-            QTimer.singleShot(120, lambda: self.open_video_file(initial_video))
+            return initial_video
+        for recent_path in self.settings.recent_files:
+            if Path(recent_path).is_file():
+                return recent_path
+        if self._playback_history:
+            ordered = sorted(self._playback_history.values(), key=lambda s: s.updated_at, reverse=True)
+            for st in ordered:
+                if st.video_path and Path(st.video_path).is_file():
+                    return st.video_path
+        return ""
+
+    def _open_startup_video(self, path: str) -> None:
+        if not self._is_closing and not self._video_path and Path(path).is_file():
+            self.open_video_file(path)
 
     # -------------------- UI Construction --------------------
     def _build_ui(self) -> None:
         central = QWidget()
+        central.setMouseTracking(True)
         self.setCentralWidget(central)
-        main_lay = QVBoxLayout(central)
-        main_lay.setContentsMargins(0, 0, 0, 0)
-        main_lay.setSpacing(0)
+        self._main_lay = QVBoxLayout(central)
+        self._main_lay.setContentsMargins(0, 0, 0, 0)
+        self._main_lay.setSpacing(0)
 
         self._splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._splitter.setMouseTracking(True)
         self._splitter.setHandleWidth(2)
 
         self._video_widget = MpvVideoWidget()
@@ -203,37 +332,43 @@ class MainWindow(QMainWindow):
         self._stage.setMinimumWidth(480)
 
         self._sidebar = TranscriptSidebar()
+        self._sidebar.setMouseTracking(True)
 
         self._splitter.addWidget(self._stage)
         self._splitter.addWidget(self._sidebar)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 0)
         self._splitter.setSizes([940, 380])
-        main_lay.addWidget(self._splitter, 1)
+        self._main_lay.addWidget(self._splitter, 1)
 
         # Control bar
         self._ctrl_bar = QFrame()
+        self._ctrl_bar.setMouseTracking(True)
         self._ctrl_bar.setStyleSheet(
             "QFrame { background-color: #101522; border-top: 1px solid rgba(148, 163, 184, 0.18); }"
             "QPushButton { padding: 5px 8px; }"
         )
-        ctrl_lay = QVBoxLayout(self._ctrl_bar)
-        ctrl_lay.setContentsMargins(12, 6, 12, 8)
-        ctrl_lay.setSpacing(6)
+        self._ctrl_lay = QVBoxLayout(self._ctrl_bar)
+        self._ctrl_lay.setContentsMargins(12, 6, 12, 8)
+        self._ctrl_lay.setSpacing(6)
 
         # Seek row
         seek_row = QHBoxLayout()
+        seek_row.setContentsMargins(0, 0, 0, 0)
         seek_row.setSpacing(10)
         self._time_lbl = QLabel("00:00 / 00:00")
         self._time_lbl.setStyleSheet("font-family: Consolas; font-size: 12px; color: #cbd5e1;")
-        self._seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self._seek_slider = SeekSlider(Qt.Orientation.Horizontal)
         self._seek_slider.setRange(0, 0)
         seek_row.addWidget(self._seek_slider, 1)
         seek_row.addWidget(self._time_lbl)
-        ctrl_lay.addLayout(seek_row)
+        self._ctrl_lay.addLayout(seek_row)
 
         # Buttons row
-        btn_row = QHBoxLayout()
+        self._btn_row_widget = QWidget()
+        self._btn_row_widget.setMouseTracking(True)
+        btn_row = QHBoxLayout(self._btn_row_widget)
+        btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(5)
 
         self._btn_play = QPushButton("▶ 播放")
@@ -287,8 +422,8 @@ class MainWindow(QMainWindow):
         ):
             btn_row.addWidget(b)
 
-        ctrl_lay.addLayout(btn_row)
-        main_lay.addWidget(self._ctrl_bar)
+        self._ctrl_lay.addWidget(self._btn_row_widget)
+        self._main_lay.addWidget(self._ctrl_bar)
 
         # Floating dictionary tooltip mounted on MainWindow so it never clips between stage and sidebar
         self._tooltip = DictionaryTooltip(self)
@@ -356,6 +491,7 @@ class MainWindow(QMainWindow):
         self._video_widget.position_changed.connect(self._on_video_position)
         self._video_widget.duration_changed.connect(self._on_video_duration)
         self._video_widget.pause_changed.connect(self._on_video_pause_changed)
+        self._video_widget.file_loaded.connect(self._on_video_file_loaded)
         self._video_widget.mpv_sub_text_changed.connect(self._on_mpv_sub_fallback)
         self._stage.double_clicked.connect(self.toggle_fullscreen)
 
@@ -442,7 +578,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "文件不存在", f"找不到视频文件:\n{vp}")
             return
 
+        if self._video_path:
+            self._save_current_video_state(force=True)
+
         resolved = str(vp.resolve())
+        saved_state = self._playback_history.get(normalize_video_key(resolved))
+        resume_pos_ms = self._compute_resume_position_ms(saved_state)
+
         self._video_path = resolved
         self.settings.last_open_dir = str(vp.parent)
         recent = [resolved] + [p for p in self.settings.recent_files if p != resolved]
@@ -463,13 +605,36 @@ class MainWindow(QMainWindow):
         self._mpv_sub_fallback = ""
         self._line_translations.clear()
 
-        self._video_widget.load_video(resolved)
+        self._pending_resume_pos_ms = resume_pos_ms
+        self._pending_restore_track_id = ""
+        self._video_pos_ms = resume_pos_ms
+        self._video_duration_ms = saved_state.duration_ms if saved_state else 0
+        self._seek_slider.blockSignals(True)
+        self._seek_slider.setRange(0, self._video_duration_ms)
+        self._seek_slider.setValue(
+            min(self._video_pos_ms, self._video_duration_ms) if self._video_duration_ms > 0 else 0
+        )
+        self._seek_slider.blockSignals(False)
+        self._time_lbl.setText(
+            f"{format_timestamp(self._video_pos_ms)} / {format_timestamp(self._video_duration_ms)}"
+        )
+
+        if resume_pos_ms > 0:
+            self._video_widget.load_video(resolved, start_ms=resume_pos_ms)
+        else:
+            self._video_widget.load_video(resolved)
         self._video_widget.set_volume(self.settings.volume)
         self._video_widget.set_speed(self.settings.playback_speed)
 
-        # Load matching local sidecar subtitles immediately
+        # Load matching local sidecar subtitles immediately and restore previous selection
         self._tracks = discover_local_subtitles(resolved)
-        self._select_best_track()
+        self._suppress_state_save = True
+        try:
+            self._restore_or_select_track(saved_state)
+        finally:
+            self._suppress_state_save = False
+        if not self._pending_restore_track_id:
+            self._save_current_video_state(force=True, position_ms=resume_pos_ms)
 
         # Scan embedded MKV/WebM text tracks asynchronously
         def _scan_embedded() -> None:
@@ -478,17 +643,72 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=_scan_embedded, daemon=True).start()
 
+    @staticmethod
+    def _compute_resume_position_ms(saved: VideoPlaybackState | None) -> int:
+        if saved is None or saved.position_ms <= 0:
+            return 0
+        dur = saved.duration_ms
+        pos = saved.position_ms
+        if dur > 0:
+            if pos >= dur - 300:
+                return 0
+            if dur > 15_000 and pos >= dur - 2_000:
+                return 0
+        return pos
+
+    def _restore_or_select_track(self, saved: VideoPlaybackState | None) -> None:
+        self._pending_restore_track_id = ""
+        if saved is not None:
+            if saved.subtitle_track_id:
+                for i, tr in enumerate(self._tracks):
+                    if tr.track_id == saved.subtitle_track_id:
+                        self._activate_track_index(i)
+                        return
+
+            if saved.subtitle_file_path and saved.subtitle_source != "embedded":
+                sub_path = Path(saved.subtitle_file_path)
+                if sub_path.is_file():
+                    if self.load_external_subtitle(
+                        sub_path,
+                        source=saved.subtitle_source or "external",
+                        quiet=True,
+                    ):
+                        return
+
+        self._select_best_track()
+        if saved is not None and saved.subtitle_source == "embedded" and saved.subtitle_track_id:
+            self._pending_restore_track_id = saved.subtitle_track_id
+
     def _on_embedded_scan_done(self, video_path: str, embedded: list[SubtitleTrack]) -> None:
-        if video_path != self._video_path or not embedded:
+        if video_path != self._video_path:
             return
+        if not embedded:
+            if self._pending_restore_track_id:
+                self._pending_restore_track_id = ""
+                self._save_current_video_state(force=True)
+            return
+
         existing_ids = {t.track_id for t in self._tracks}
         for tr in embedded:
             if tr.track_id not in existing_ids:
                 self._tracks.append(tr)
-        if self._current_track_idx < 0:
-            self._select_best_track()
-        else:
-            self._sidebar.set_tracks(self._tracks, self._current_track_idx)
+
+        restored = False
+        if self._pending_restore_track_id:
+            target_id = self._pending_restore_track_id
+            self._pending_restore_track_id = ""
+            for i, tr in enumerate(self._tracks):
+                if tr.track_id == target_id:
+                    self._activate_track_index(i)
+                    restored = True
+                    break
+
+        if not restored:
+            if self._current_track_idx < 0:
+                self._select_best_track()
+            else:
+                self._sidebar.set_tracks(self._tracks, self._current_track_idx)
+                self._save_current_video_state(force=True)
         if self._sub_dialog and self._sub_dialog.isVisible():
             self._sub_dialog.refresh_state()
 
@@ -509,22 +729,26 @@ class MainWindow(QMainWindow):
     def _activate_track_index(self, idx: int) -> None:
         if not (0 <= idx < len(self._tracks)):
             return
+        self._pending_restore_track_id = ""
         self._current_track_idx = idx
         tr = self._tracks[idx]
         self._orig_cues = clone_cues(tr.cues)
         self._apply_cue_list(clone_cues(tr.cues), status_text=f"已加载 {len(tr.cues)} 句 · {tr.title}")
         self._sidebar.set_tracks(self._tracks, idx)
+        self._save_current_video_state(force=True)
 
-    def load_external_subtitle(self, path: str | Path, source: str = "external") -> None:
+    def load_external_subtitle(self, path: str | Path, source: str = "external", quiet: bool = False) -> bool:
         p = Path(path)
         try:
             cues = load_subtitle_file(p)
         except Exception as exc:
-            QMessageBox.warning(self, "字幕解析失败", f"无法解析字幕文件 {p.name}:\n{exc}")
-            return
+            if not quiet:
+                QMessageBox.warning(self, "字幕解析失败", f"无法解析字幕文件 {p.name}:\n{exc}")
+            return False
         if not cues:
-            QMessageBox.information(self, "提示", f"字幕文件 {p.name} 中未解析到有效台词。")
-            return
+            if not quiet:
+                QMessageBox.information(self, "提示", f"字幕文件 {p.name} 中未解析到有效台词。")
+            return False
 
         prefix = "在线 · " if source == "downloaded" else "本地 · "
         track = SubtitleTrack(
@@ -540,9 +764,10 @@ class MainWindow(QMainWindow):
             if existing.track_id == track.track_id:
                 self._tracks[i] = track
                 self._activate_track_index(i)
-                return
+                return True
         self._tracks.append(track)
         self._activate_track_index(len(self._tracks) - 1)
+        return True
 
     def _apply_cue_list(self, cues: list[SubtitleCue], status_text: str | None = None) -> None:
         self._cues = cues
@@ -584,7 +809,86 @@ class MainWindow(QMainWindow):
         self._apply_cue_list(new_cues, status_text=f"已加载 {len(new_cues)} 句（自定义校准）")
 
     # -------------------- Playback Sync & A/S/D Shortcuts --------------------
+    def _current_playback_pos_ms(self) -> int:
+        if self._video_widget.get_duration_ms() > 0:
+            return self._video_widget.get_position_ms()
+        return self._video_pos_ms
+
+    def _save_current_video_state(self, force: bool = False, position_ms: int | None = None) -> None:
+        if self._suppress_state_save or not self._video_path:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_state_save_ts) < PLAYBACK_SAVE_INTERVAL_SEC:
+            return
+
+        key = normalize_video_key(self._video_path)
+        prev = self._playback_history.get(key)
+
+        if self._pending_resume_pos_ms > 0 and prev is not None and position_ms is None:
+            pos_ms = prev.position_ms
+            dur_ms = max(self._video_duration_ms, prev.duration_ms)
+        else:
+            pos_ms = max(0, self._current_playback_pos_ms() if position_ms is None else position_ms)
+            dur_ms = max(0, self._video_duration_ms)
+
+        if self._pending_restore_track_id and prev is not None:
+            sub_track_id = prev.subtitle_track_id
+            sub_file_path = prev.subtitle_file_path
+            sub_source = prev.subtitle_source
+        elif 0 <= self._current_track_idx < len(self._tracks):
+            tr = self._tracks[self._current_track_idx]
+            sub_track_id = tr.track_id
+            sub_file_path = tr.file_path
+            sub_source = tr.source
+        else:
+            sub_track_id = ""
+            sub_file_path = ""
+            sub_source = ""
+
+        state = VideoPlaybackState(
+            video_path=self._video_path,
+            position_ms=pos_ms,
+            duration_ms=dur_ms,
+            subtitle_track_id=sub_track_id,
+            subtitle_file_path=sub_file_path,
+            subtitle_source=sub_source,
+            updated_at=time.time(),
+        )
+        self._playback_history[key] = state
+        self._last_state_save_ts = now
+        self.store.save_playback_history(self._playback_history)
+
+    def _on_video_file_loaded(self, loaded_path: str) -> None:
+        if not self._video_path or normalize_video_key(loaded_path) != normalize_video_key(self._video_path):
+            return
+        target_ms = self._pending_resume_pos_ms
+        if target_ms <= 0:
+            return
+        dur_ms = self._video_widget.get_duration_ms() or self._video_duration_ms
+        if dur_ms > 0 and (target_ms >= dur_ms - 300 or (dur_ms > 15_000 and target_ms >= dur_ms - 2_000)):
+            self._pending_resume_pos_ms = 0
+            self._video_pos_ms = 0
+            self._seek_slider.blockSignals(True)
+            self._seek_slider.setValue(0)
+            self._seek_slider.blockSignals(False)
+            self._time_lbl.setText(f"00:00 / {format_timestamp(self._video_duration_ms)}")
+            self._sync_subtitle()
+            self._video_widget.seek_ms(0, exact=True)
+            self._save_current_video_state(force=True, position_ms=0)
+            return
+        actual_ms = self._video_widget.get_position_ms()
+        if abs(actual_ms - target_ms) > 2_500:
+            self._video_widget.seek_ms(target_ms, exact=True)
+        else:
+            self._pending_resume_pos_ms = 0
+
     def _on_video_position(self, pos_ms: int) -> None:
+        if self._pending_resume_pos_ms > 0:
+            if pos_ms > 0 and abs(pos_ms - self._pending_resume_pos_ms) <= 2_500:
+                self._pending_resume_pos_ms = 0
+            else:
+                return
+
         self._video_pos_ms = pos_ms
         if not self._slider_dragging:
             self._seek_slider.blockSignals(True)
@@ -592,10 +896,15 @@ class MainWindow(QMainWindow):
             self._seek_slider.blockSignals(False)
         self._time_lbl.setText(f"{format_timestamp(pos_ms)} / {format_timestamp(self._video_duration_ms)}")
         self._sync_subtitle()
+        self._save_current_video_state(force=False, position_ms=pos_ms)
 
     def _on_video_duration(self, dur_ms: int) -> None:
         self._video_duration_ms = max(0, dur_ms)
         self._seek_slider.setRange(0, self._video_duration_ms)
+        if not self._slider_dragging and self._video_duration_ms > 0:
+            self._seek_slider.blockSignals(True)
+            self._seek_slider.setValue(min(self._video_pos_ms, self._video_duration_ms))
+            self._seek_slider.blockSignals(False)
         self._time_lbl.setText(f"{format_timestamp(self._video_pos_ms)} / {format_timestamp(self._video_duration_ms)}")
 
     def _on_video_pause_changed(self, paused: bool) -> None:
@@ -603,6 +912,8 @@ class MainWindow(QMainWindow):
         if not paused:
             self._paused_by_hover = False
             self._paused_by_click = False
+        elif self._video_path:
+            self._save_current_video_state(force=True)
 
     def _on_mpv_sub_fallback(self, text: str) -> None:
         self._mpv_sub_fallback = text
@@ -618,13 +929,24 @@ class MainWindow(QMainWindow):
 
     def _on_seek_pressed(self) -> None:
         self._slider_dragging = True
+        if self._is_fullscreen:
+            self._fs_ctrl_hide_timer.stop()
 
     def _on_seek_moved(self, val: int) -> None:
         self._time_lbl.setText(f"{format_timestamp(val)} / {format_timestamp(self._video_duration_ms)}")
 
     def _on_seek_released(self) -> None:
         self._slider_dragging = False
-        self._video_widget.seek_ms(self._seek_slider.value(), exact=False)
+        if self._video_path:
+            self._pending_resume_pos_ms = 0
+            target_ms = self._seek_slider.value()
+            self._video_pos_ms = target_ms
+            self._time_lbl.setText(f"{format_timestamp(target_ms)} / {format_timestamp(self._video_duration_ms)}")
+            self._sync_subtitle()
+            self._video_widget.seek_ms(target_ms, exact=True)
+            self._save_current_video_state(force=True, position_ms=target_ms)
+        if self._is_fullscreen:
+            self._fs_ctrl_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
 
     def _on_speed_changed(self) -> None:
         spd = float(self._speed_combo.currentData() or 1.0)
@@ -639,17 +961,23 @@ class MainWindow(QMainWindow):
 
     def _seek_to_cue_and_play(self, cue_idx: int) -> None:
         if 0 <= cue_idx < len(self._cues):
-            self._video_widget.seek_ms(self._cues[cue_idx].start_ms + 10, exact=True)
+            self._pending_resume_pos_ms = 0
+            target_ms = self._cues[cue_idx].start_ms + 10
+            self._video_widget.seek_ms(target_ms, exact=True)
             self._video_widget.set_paused(False)
+            self._save_current_video_state(force=True, position_ms=target_ms)
 
     def jump_cue(self, action: str) -> None:
         """Jump to previous ('a'), repeat current ('s'), or next ('d') cue."""
         if not self._video_path or not self._cues:
             return
+        self._pending_resume_pos_ms = 0
         now_ms = self._video_widget.get_position_ms()
         target_idx = find_navigation_target(self._cues, self._start_times, now_ms, action)
         if 0 <= target_idx < len(self._cues):
-            self._video_widget.seek_ms(self._cues[target_idx].start_ms + 10, exact=True)
+            target_ms = self._cues[target_idx].start_ms + 10
+            self._video_widget.seek_ms(target_ms, exact=True)
+            self._save_current_video_state(force=True, position_ms=target_ms)
 
     def _sync_subtitle(self) -> None:
         if not self.settings.enabled:
@@ -977,7 +1305,7 @@ class MainWindow(QMainWindow):
             self._sub_dialog.track_activate_requested.connect(self._activate_track_index)
             self._sub_dialog.rescan_tracks_requested.connect(self._rescan_all_tracks)
             self._sub_dialog.calibrated_cues_applied.connect(self._on_calibrated_cues_applied)
-            self._sub_dialog.seek_video_ms_requested.connect(lambda ms: self._video_widget.seek_ms(ms, exact=True))
+            self._sub_dialog.seek_video_ms_requested.connect(self._seek_from_studio)
         else:
             self._sub_dialog._tabs.setCurrentIndex(tab_idx)
             self._sub_dialog.refresh_state()
@@ -1030,6 +1358,11 @@ class MainWindow(QMainWindow):
         else:
             self._sidebar.set_tracks(self._tracks, self._current_track_idx)
 
+    def _seek_from_studio(self, ms: int) -> None:
+        self._pending_resume_pos_ms = 0
+        self._video_widget.seek_ms(ms, exact=True)
+        self._save_current_video_state(force=True, position_ms=ms)
+
     def open_settings_dialog(self, tab_idx: int = 0) -> None:
         if self._settings_dialog is None:
             self._settings_dialog = SettingsVocabDialog(
@@ -1052,24 +1385,208 @@ class MainWindow(QMainWindow):
         self._settings_dialog.activateWindow()
 
     # -------------------- Fullscreen, Drag&Drop, Keyboard Events --------------------
+    def _set_fullscreen_ctrl_bar_compact(self, compact: bool) -> None:
+        self._btn_row_widget.setVisible(not compact)
+        if compact:
+            self._ctrl_bar.setStyleSheet(
+                "QFrame { background-color: rgba(16, 21, 34, 0.84); border-top: 1px solid rgba(148, 163, 184, 0.22); }"
+            )
+            self._ctrl_lay.setContentsMargins(14, 2, 14, 2)
+            self._ctrl_lay.setSpacing(0)
+            self._seek_slider.setFixedHeight(14)
+            self._seek_slider.setStyleSheet(
+                "QSlider::groove:horizontal { height: 3px; background: rgba(148, 163, 184, 0.28); border-radius: 1px; }"
+                "QSlider::sub-page:horizontal { background: #38bdf8; border-radius: 1px; }"
+                "QSlider::handle:horizontal { background: #f8fafc; border: 1.5px solid #38bdf8; "
+                "width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; }"
+            )
+            self._time_lbl.setStyleSheet("font-family: Consolas; font-size: 11px; color: #cbd5e1; background: transparent;")
+        else:
+            self._ctrl_bar.setStyleSheet(
+                "QFrame { background-color: #101522; border-top: 1px solid rgba(148, 163, 184, 0.18); }"
+                "QPushButton { padding: 5px 8px; }"
+            )
+            self._ctrl_lay.setContentsMargins(12, 6, 12, 8)
+            self._ctrl_lay.setSpacing(6)
+            self._seek_slider.setMinimumHeight(0)
+            self._seek_slider.setMaximumHeight(16777215)
+            self._seek_slider.setStyleSheet("")
+            self._time_lbl.setStyleSheet("font-family: Consolas; font-size: 12px; color: #cbd5e1;")
+
+    def _position_fullscreen_ctrl_bar(self) -> None:
+        if not self._is_fullscreen:
+            return
+        central = self.centralWidget()
+        if central is None or central.width() <= 0 or central.height() <= 0:
+            return
+        bar_h = max(18, self._ctrl_bar.sizeHint().height())
+        self._ctrl_bar.setGeometry(0, central.height() - bar_h, central.width(), bar_h)
+        self._ctrl_bar.raise_()
+        if self._tooltip_visible:
+            self._tooltip.raise_()
+
+    def _apply_windows_non_exclusive_fullscreen(self) -> None:
+        """Prevent Windows DWM/OpenGL exclusive fullscreen flip black flashes on tooltip/overlay updates."""
+        if sys.platform != "win32" or not self._is_fullscreen:
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.windll.user32
+
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if not hmon or not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return
+            mon = mi.rcMonitor
+            if (rect.left, rect.top, rect.right, rect.bottom) == (mon.left, mon.top, mon.right, mon.bottom):
+                user32.SetWindowPos(
+                    hwnd,
+                    0,
+                    mon.left,
+                    mon.top,
+                    mon.right - mon.left,
+                    (mon.bottom - mon.top) + 1,
+                    0x0004 | 0x0010,  # SWP_NOZORDER | SWP_NOACTIVATE
+                )
+        except Exception:
+            pass
+
+    def _capture_win32_style(self) -> int | None:
+        if sys.platform != "win32":
+            return None
+        try:
+            hwnd = int(self.winId())
+            return int(ctypes.windll.user32.GetWindowLongW(hwnd, -16)) if hwnd else None
+        except Exception:
+            return None
+
+    def _restore_win32_style(self, style: int | None) -> None:
+        if sys.platform != "win32" or style is None:
+            return
+        try:
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            user32 = ctypes.windll.user32
+            user32.SetWindowLongW(hwnd, -16, style)
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+        except Exception:
+            pass
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._is_fullscreen:
+            self._apply_windows_non_exclusive_fullscreen()
+            self._position_fullscreen_ctrl_bar()
+
+    def _is_cursor_over_overlay(self, global_pos: QPoint) -> bool:
+        if not self._overlay.isVisible():
+            return False
+        local_overlay = self._overlay.mapFromGlobal(global_pos)
+        return self._overlay.rect().contains(local_overlay)
+
+    def _is_cursor_in_bottom_zone(self, global_pos: QPoint) -> bool:
+        central = self.centralWidget()
+        if central is None or central.height() <= 0:
+            return False
+        local_pos = central.mapFromGlobal(global_pos)
+        if not central.rect().contains(local_pos):
+            return False
+        if self._ctrl_bar.isVisible() and self._ctrl_bar.geometry().contains(local_pos):
+            return True
+        if self._is_cursor_over_overlay(global_pos):
+            return False
+        return local_pos.y() >= central.height() - FULLSCREEN_BOTTOM_TRIGGER_PX
+
+    def _reset_fs_ctrl_hide_timer(self) -> None:
+        if self._is_fullscreen:
+            self._fs_ctrl_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
+
+    def _schedule_fs_ctrl_hide_if_idle(self) -> None:
+        if (
+            self._ctrl_bar.isVisible()
+            and not self._slider_dragging
+            and not self._speed_combo.view().isVisible()
+            and not self._fs_ctrl_hide_timer.isActive()
+        ):
+            self._reset_fs_ctrl_hide_timer()
+
+    def _handle_fullscreen_mouse_move(self, global_pos: QPoint) -> None:
+        if not self._is_fullscreen:
+            return
+        if self._last_fs_mouse_global_pos == global_pos:
+            return
+        self._last_fs_mouse_global_pos = global_pos
+        if self._is_cursor_in_bottom_zone(global_pos):
+            if not self._ctrl_bar.isVisible():
+                self._position_fullscreen_ctrl_bar()
+                self._ctrl_bar.show()
+                self._position_fullscreen_ctrl_bar()
+            self._reset_fs_ctrl_hide_timer()
+        else:
+            self._schedule_fs_ctrl_hide_if_idle()
+
+    def _on_fs_ctrl_hide_timeout(self) -> None:
+        if not self._is_fullscreen:
+            return
+        if self._slider_dragging or self._speed_combo.view().isVisible():
+            self._reset_fs_ctrl_hide_timer()
+            return
+        self._last_fs_mouse_global_pos = QCursor.pos()
+        self._ctrl_bar.hide()
+
     def toggle_fullscreen(self) -> None:
         if not self._is_fullscreen:
             self._was_maximized_before_fs = self.isMaximized()
+            self._fs_pre_normal_geom = None if self._was_maximized_before_fs else QRect(self.geometry())
+            self._fs_pre_win32_style = self._capture_win32_style()
             self._is_fullscreen = True
             self._fs_sidebar_visible = False
+            self._last_fs_mouse_global_pos = QCursor.pos()
             self.menuBar().hide()
             self._btn_fs.setText("⛶ 退出全屏")
+            self._main_lay.removeWidget(self._ctrl_bar)
+            self._set_fullscreen_ctrl_bar_compact(True)
+            self._ctrl_bar.show()
             self._apply_settings()
             self.showFullScreen()
+            self._apply_windows_non_exclusive_fullscreen()
+            self._position_fullscreen_ctrl_bar()
+            self._reset_fs_ctrl_hide_timer()
         else:
             self._is_fullscreen = False
+            self._fs_ctrl_hide_timer.stop()
+            self._last_fs_mouse_global_pos = None
             self.menuBar().show()
             self._btn_fs.setText("⛶ 全屏")
+            self._set_fullscreen_ctrl_bar_compact(False)
+            if self._main_lay.indexOf(self._ctrl_bar) < 0:
+                self._main_lay.addWidget(self._ctrl_bar)
+            self._ctrl_bar.show()
             self._apply_settings()
+            self._restore_win32_style(self._fs_pre_win32_style)
+            self._fs_pre_win32_style = None
             if self._was_maximized_before_fs:
                 self.showMaximized()
             else:
                 self.showNormal()
+                if self._fs_pre_normal_geom is not None:
+                    self.setGeometry(self._fs_pre_normal_geom)
+            self._fs_pre_normal_geom = None
         self._overlay.reposition()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -1091,6 +1608,18 @@ class MainWindow(QMainWindow):
                 self.load_external_subtitle(local_path)
 
     def eventFilter(self, obj, event: QEvent) -> bool:
+        if self._is_closing:
+            return False
+        if self._is_fullscreen:
+            if event.type() == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                if isinstance(obj, QWidget) and obj.window() is self:
+                    self._handle_fullscreen_mouse_move(event.globalPosition().toPoint())
+            elif event.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
+                if self._ctrl_bar.isVisible() and (obj is self._ctrl_bar or self._ctrl_bar.isAncestorOf(obj)):
+                    self._reset_fs_ctrl_hide_timer()
+            elif event.type() == QEvent.Type.Leave and obj is self:
+                self._schedule_fs_ctrl_hide_if_idle()
+
         if event.type() == QEvent.Type.MouseButtonPress and self._tooltip_visible:
             me = event
             if isinstance(me, QMouseEvent):
@@ -1137,10 +1666,14 @@ class MainWindow(QMainWindow):
                     self.toggle_sidebar()
                     return True
                 elif key == Qt.Key.Key_Left:
+                    self._pending_resume_pos_ms = 0
                     self._video_widget.seek_relative_sec(-5.0)
+                    self._save_current_video_state(force=True)
                     return True
                 elif key == Qt.Key.Key_Right:
+                    self._pending_resume_pos_ms = 0
                     self._video_widget.seek_relative_sec(5.0)
+                    self._save_current_video_state(force=True)
                     return True
                 elif key == Qt.Key.Key_Up:
                     self._vol_slider.setValue(min(130, self._vol_slider.value() + 5))
@@ -1168,6 +1701,15 @@ class MainWindow(QMainWindow):
         return super().eventFilter(obj, event)
 
     def closeEvent(self, event) -> None:
+        self._is_closing = True
+        self._startup_video_timer.stop()
+        self._hover_intent_timer.stop()
+        self._hide_tooltip_timer.stop()
+        self._fs_ctrl_hide_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self._save_current_video_state(force=True)
         self.speaker.stop()
         self._video_widget.cleanup()
         super().closeEvent(event)
