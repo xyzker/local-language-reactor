@@ -1,0 +1,617 @@
+"""Draggable translucent interactive subtitle overlay rendered over the video viewport."""
+
+from __future__ import annotations
+
+import re
+
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QFont, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from local_language_reactor.dictionary.tokenizer import tokenize_text
+
+
+class FlowLayout(QLayout):
+    """Centered multi-line wrapping flow layout for interactive word tokens."""
+
+    def __init__(self, parent: QWidget | None = None, h_spacing: int = 6, v_spacing: int = 4) -> None:
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int):
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def single_line_width(self) -> int:
+        """Compute total preferred width if all items sit on one horizontal line."""
+        m = self.contentsMargins()
+        if not self._items:
+            return m.left() + m.right()
+        total = sum(item.sizeHint().width() for item in self._items)
+        total += self._h_spacing * max(0, len(self._items) - 1)
+        return total + m.left() + m.right()
+
+    def sizeHint(self) -> QSize:
+        m = self.contentsMargins()
+        max_h = max((item.sizeHint().height() for item in self._items), default=24)
+        return QSize(self.single_line_width(), max_h + m.top() + m.bottom())
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        size += QSize(m.left() + m.right(), m.top() + m.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        effective = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        lines: list[list[tuple[object, QSize]]] = []
+        current_line: list[tuple[object, QSize]] = []
+        line_w = 0
+
+        for item in self._items:
+            sz = item.sizeHint()
+            next_w = line_w + (self._h_spacing if current_line else 0) + sz.width()
+            if current_line and next_w > effective.width():
+                lines.append(current_line)
+                current_line = [(item, sz)]
+                line_w = sz.width()
+            else:
+                current_line.append((item, sz))
+                line_w = next_w
+        if current_line:
+            lines.append(current_line)
+
+        y = effective.y()
+        for line in lines:
+            total_w = sum(sz.width() for _, sz in line) + self._h_spacing * max(0, len(line) - 1)
+            line_h = max((sz.height() for _, sz in line), default=0)
+            x = effective.x() + max(0, (effective.width() - total_w) // 2)
+            for item, sz in line:
+                if not test_only:
+                    item.setGeometry(QRect(QPoint(x, y + (line_h - sz.height()) // 2), sz))
+                x += sz.width() + self._h_spacing
+            y += line_h + self._v_spacing
+
+        total_h = (y - self._v_spacing - effective.y()) if lines else 0
+        return total_h + m.top() + m.bottom()
+
+
+class WordTokenLabel(QLabel):
+    """Clickable, hoverable English word token inside the subtitle overlay."""
+
+    hovered = Signal(object)
+    left = Signal(object)
+    clicked = Signal(object)
+
+    def __init__(self, text: str, normalized: str, context: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.word = normalized
+        self.display_word = text
+        self.context = context
+        self._active = False
+        self._saved = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._apply_style()
+
+    def set_saved(self, saved: bool) -> None:
+        if self._saved != saved:
+            self._saved = saved
+            self._apply_style()
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self._apply_style()
+
+    def _apply_style(self) -> None:
+        bg = "rgba(56, 189, 248, 0.34)" if self._active else "transparent"
+        color = "#7dd3fc" if self._active else "#ffffff"
+        underline = "border-bottom: 2px solid rgba(250, 204, 21, 0.85);" if self._saved else "border-bottom: none;"
+        self.setStyleSheet(
+            f"QLabel {{ background-color: {bg}; color: {color}; border-radius: 4px; padding: 0px 1px; margin: 0px; {underline} }}"
+        )
+
+    def enterEvent(self, event: QEvent) -> None:
+        self.hovered.emit(self)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self.left.emit(self)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
+            self.clicked.emit(self)
+            return
+        super().mousePressEvent(event)
+
+
+class SubtitleOverlay(QFrame):
+    """Draggable floating subtitle card centered over video with hover action bar and tokenized words."""
+
+    word_hovered = Signal(str, str, str, QRect, object)  # word, display, context, global_rect, token_widget
+    word_left = Signal()
+    word_clicked = Signal(str, str, str, QRect, object)
+    toggle_setting_requested = Signal(str)
+    calibrate_requested = Signal()
+    position_changed = Signal(object)  # [x_ratio, y_ratio] or None
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("subtitleOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMouseTracking(True)
+        self.hide()
+
+        self._saved_words: set[str] = set()
+        self._active_word_widget: WordTokenLabel | None = None
+        self._word_widgets: list[WordTokenLabel] = []
+        self._punct_widgets: list[QLabel] = []
+        self._current_en_text: str | None = None
+        self._custom_pos: list[float] | None = None
+        self._font_family = "Segoe UI"
+        self._font_size = 24
+        self._show_cn = False
+        self._controls_visible_offset = 24
+
+        self._dragging = False
+        self._drag_start_global = QPoint()
+        self._drag_start_pos = QPoint()
+
+        self.setStyleSheet("""
+            QFrame#subtitleOverlay {
+                background: transparent;
+            }
+            QFrame#overlayToolbar {
+                background-color: rgba(16, 20, 30, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                border-radius: 8px;
+            }
+            QPushButton#miniBtn {
+                background: transparent;
+                border: 1px solid transparent;
+                color: #cbd5e1;
+                font-size: 11px;
+                padding: 3px 8px;
+                border-radius: 5px;
+            }
+            QPushButton#miniBtn:hover {
+                background-color: rgba(56, 189, 248, 0.22);
+                border-color: rgba(56, 189, 248, 0.5);
+                color: #ffffff;
+            }
+            QPushButton#miniBtn[active="true"] {
+                background-color: rgba(14, 165, 233, 0.28);
+                border-color: #38bdf8;
+                color: #7dd3fc;
+            }
+            QFrame#overlayBox {
+                background-color: rgba(12, 14, 20, 0.84);
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                border-radius: 12px;
+            }
+            QLabel#subCn {
+                color: #cbd5e1;
+            }
+        """)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        # Mini action bar
+        self._toolbar = QFrame()
+        self._toolbar.setObjectName("overlayToolbar")
+        tb_lay = QHBoxLayout(self._toolbar)
+        tb_lay.setContentsMargins(6, 3, 6, 3)
+        tb_lay.setSpacing(4)
+
+        self._drag_lbl = QPushButton("⋮⋮ 拖动")
+        self._drag_lbl.setObjectName("miniBtn")
+        self._drag_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._drag_lbl.setToolTip("按住拖动字幕位置（双击复位）")
+
+        self._btn_cn = QPushButton("中译")
+        self._btn_cn.setObjectName("miniBtn")
+        self._btn_cn.clicked.connect(lambda: self.toggle_setting_requested.emit("show_line_translation"))
+
+        self._btn_pause = QPushButton("悬停暂停")
+        self._btn_pause.setObjectName("miniBtn")
+        self._btn_pause.clicked.connect(lambda: self.toggle_setting_requested.emit("auto_pause_on_hover"))
+
+        self._btn_sb = QPushButton("字幕栏")
+        self._btn_sb.setObjectName("miniBtn")
+        self._btn_sb.clicked.connect(lambda: self.toggle_setting_requested.emit("show_sidebar"))
+
+        self._btn_cal = QPushButton("校准")
+        self._btn_cal.setObjectName("miniBtn")
+        self._btn_cal.clicked.connect(self.calibrate_requested.emit)
+
+        self._btn_reset = QPushButton("复位")
+        self._btn_reset.setObjectName("miniBtn")
+        self._btn_reset.clicked.connect(self.reset_position)
+        self._btn_reset.hide()
+
+        for b in (self._drag_lbl, self._btn_cn, self._btn_pause, self._btn_sb, self._btn_cal, self._btn_reset):
+            tb_lay.addWidget(b)
+
+        self._toolbar.hide()
+        outer.addWidget(self._toolbar, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Main subtitle card
+        self._box = QFrame()
+        self._box.setObjectName("overlayBox")
+        self._box.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._box.installEventFilter(self)
+        self._drag_lbl.installEventFilter(self)
+
+        box_lay = QVBoxLayout(self._box)
+        box_lay.setContentsMargins(18, 10, 18, 10)
+        box_lay.setSpacing(5)
+
+        self._en_container = QWidget()
+        self._en_container.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._flow = FlowLayout(self._en_container, h_spacing=5, v_spacing=4)
+        self._flow.setContentsMargins(0, 0, 0, 0)
+        box_lay.addWidget(self._en_container, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._cn_lbl = QLabel()
+        self._cn_lbl.setObjectName("subCn")
+        self._cn_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._cn_lbl.setWordWrap(True)
+        self._cn_lbl.hide()
+        box_lay.addWidget(self._cn_lbl)
+
+        outer.addWidget(self._box, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def _make_fonts(self) -> tuple[QFont, QFont]:
+        en_font = QFont(self._font_family)
+        en_font.setPixelSize(max(14, int(self._font_size)))
+        en_font.setWeight(QFont.Weight.DemiBold)
+        cn_font = QFont(self._font_family)
+        cn_font.setPixelSize(max(12, round(self._font_size * 0.68)))
+        return en_font, cn_font
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._toolbar.show()
+        self.reposition()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if not self._dragging:
+            self._toolbar.hide()
+            self.reposition()
+        super().leaveEvent(event)
+
+    def eventFilter(self, obj, event: QEvent) -> bool:
+        box = getattr(self, "_box", None)
+        drag_lbl = getattr(self, "_drag_lbl", None)
+        if obj in (box, drag_lbl):
+            if event.type() == QEvent.Type.MouseButtonDblClick and obj == drag_lbl:
+                self.reset_position()
+                return True
+            if event.type() == QEvent.Type.MouseButtonPress:
+                me = event
+                if isinstance(me, QMouseEvent) and me.button() == Qt.MouseButton.LeftButton:
+                    self._dragging = True
+                    self._drag_start_global = me.globalPosition().toPoint()
+                    self._drag_start_pos = self.pos()
+                    self._box.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    return True
+            if event.type() == QEvent.Type.MouseMove and self._dragging:
+                me = event
+                if isinstance(me, QMouseEvent):
+                    delta = me.globalPosition().toPoint() - self._drag_start_global
+                    self._move_clamped(self._drag_start_pos + delta)
+                    return True
+            if event.type() == QEvent.Type.MouseButtonRelease and self._dragging:
+                self._dragging = False
+                self._box.setCursor(Qt.CursorShape.OpenHandCursor)
+                self._commit_drag_position()
+                return True
+        return super().eventFilter(obj, event)
+
+    def apply_settings(
+        self,
+        font_family: str,
+        font_size: int,
+        show_cn: bool,
+        auto_pause: bool,
+        show_sidebar: bool,
+        custom_pos: list[float] | None,
+    ) -> None:
+        self._font_family = font_family
+        self._font_size = font_size
+        self._show_cn = show_cn
+        self._custom_pos = custom_pos
+
+        self._set_btn_active(self._btn_cn, show_cn)
+        self._set_btn_active(self._btn_pause, auto_pause)
+        self._set_btn_active(self._btn_sb, show_sidebar)
+        self._btn_reset.setVisible(custom_pos is not None)
+
+        en_font, cn_font = self._make_fonts()
+        for lbl in self._word_widgets:
+            lbl.setFont(en_font)
+        for p_lbl in self._punct_widgets:
+            p_lbl.setFont(en_font)
+        self._cn_lbl.setFont(cn_font)
+        if not show_cn:
+            self._cn_lbl.hide()
+
+        self.reposition()
+
+    @staticmethod
+    def _set_btn_active(btn: QPushButton, active: bool) -> None:
+        btn.setProperty("active", "true" if active else "false")
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+
+    def set_saved_words(self, words: set[str]) -> None:
+        self._saved_words = words
+        for lbl in self._word_widgets:
+            lbl.set_saved(lbl.word in words)
+
+    def clear_active_word(self) -> None:
+        if self._active_word_widget is not None:
+            try:
+                self._active_word_widget.set_active(False)
+            except RuntimeError:
+                pass
+            self._active_word_widget = None
+
+    def set_subtitle(self, en_text: str, cn_text: str = "") -> None:
+        if not en_text:
+            self._current_en_text = None
+            self.hide()
+            return
+
+        if en_text != self._current_en_text:
+            self._current_en_text = en_text
+            self._rebuild_tokens(en_text)
+
+        if self._show_cn and cn_text:
+            self._cn_lbl.setText(cn_text)
+            self._cn_lbl.show()
+        elif self._show_cn:
+            self._cn_lbl.setText("翻译中...")
+            self._cn_lbl.show()
+        else:
+            self._cn_lbl.hide()
+
+        self.show()
+        self.raise_()
+        self.reposition()
+
+    def _make_punct_label(self, txt: str, font: QFont, parent: QWidget) -> QLabel:
+        lbl = QLabel(txt, parent)
+        lbl.setFont(font)
+        lbl.setContentsMargins(0, 0, 0, 0)
+        lbl.setStyleSheet("color: #e2e8f0; background: transparent; padding: 0px; margin: 0px;")
+        self._punct_widgets.append(lbl)
+        return lbl
+
+    def _add_flow_widget(self, widget: QWidget) -> None:
+        widget.show()
+        self._flow.addWidget(widget)
+
+    def _rebuild_tokens(self, text: str) -> None:
+        self._active_word_widget = None
+        self._word_widgets.clear()
+        self._punct_widgets.clear()
+        while self._flow.count():
+            item = self._flow.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        en_font, _ = self._make_fonts()
+        tokens = tokenize_text(text)
+        pending_leading = ""
+        idx = 0
+
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok.kind == "text":
+                stripped = tok.value.strip()
+                if stripped and idx + 1 < len(tokens) and tokens[idx + 1].kind == "word":
+                    m = re.match(r"^(.*?)\s+([^\s]+)$", tok.value)
+                    if m:
+                        mid_txt = m.group(1).strip()
+                        if mid_txt:
+                            self._add_flow_widget(self._make_punct_label(mid_txt, en_font, self._en_container))
+                        pending_leading = m.group(2)
+                    elif not tok.value.endswith(" "):
+                        pending_leading += stripped
+                    else:
+                        self._add_flow_widget(self._make_punct_label(stripped, en_font, self._en_container))
+                elif stripped:
+                    self._add_flow_widget(self._make_punct_label(stripped, en_font, self._en_container))
+                idx += 1
+                continue
+
+            # Word token: inspect immediately following text token for attached trailing punctuation
+            trailing = ""
+            extra_mid = ""
+            consumed_next_ends_space = False
+            if idx + 1 < len(tokens) and tokens[idx + 1].kind == "text":
+                next_raw = tokens[idx + 1].value
+                m_trail = re.match(r"^([^\s]+)(?:\s+(.*))?$", next_raw)
+                if m_trail:
+                    trailing = m_trail.group(1)
+                    extra_mid = (m_trail.group(2) or "").strip()
+                    consumed_next_ends_space = next_raw.endswith(" ")
+                    idx += 1
+                elif next_raw.isspace():
+                    idx += 1
+
+            word_lbl = WordTokenLabel(tok.value, tok.normalized, text, self._en_container)
+            word_lbl.setFont(en_font)
+            word_lbl.set_saved(tok.normalized in self._saved_words)
+            word_lbl.hovered.connect(self._on_word_hovered)
+            word_lbl.left.connect(self._on_word_left)
+            word_lbl.clicked.connect(self._on_word_clicked)
+            self._word_widgets.append(word_lbl)
+
+            if pending_leading or trailing:
+                grp = QWidget(self._en_container)
+                grp_lay = QHBoxLayout(grp)
+                grp_lay.setContentsMargins(0, 0, 0, 0)
+                grp_lay.setSpacing(0)
+                if pending_leading:
+                    p_lead = self._make_punct_label(pending_leading, en_font, grp)
+                    p_lead.show()
+                    grp_lay.addWidget(p_lead)
+                    pending_leading = ""
+                word_lbl.show()
+                grp_lay.addWidget(word_lbl)
+                if trailing:
+                    p_trail = self._make_punct_label(trailing, en_font, grp)
+                    p_trail.show()
+                    grp_lay.addWidget(p_trail)
+                self._add_flow_widget(grp)
+            else:
+                self._add_flow_widget(word_lbl)
+
+            if extra_mid:
+                if idx + 1 < len(tokens) and tokens[idx + 1].kind == "word" and not consumed_next_ends_space:
+                    pending_leading = extra_mid
+                else:
+                    self._add_flow_widget(self._make_punct_label(extra_mid, en_font, self._en_container))
+
+            idx += 1
+
+        self._flow.invalidate()
+
+    def _on_word_hovered(self, lbl: WordTokenLabel) -> None:
+        self.clear_active_word()
+        self._active_word_widget = lbl
+        lbl.set_active(True)
+        g_rect = QRect(lbl.mapToGlobal(QPoint(0, 0)), lbl.size())
+        self.word_hovered.emit(lbl.word, lbl.display_word, lbl.context, g_rect, lbl)
+
+    def _on_word_left(self, lbl: WordTokenLabel) -> None:
+        self.word_left.emit()
+
+    def _on_word_clicked(self, lbl: WordTokenLabel) -> None:
+        self.clear_active_word()
+        self._active_word_widget = lbl
+        lbl.set_active(True)
+        g_rect = QRect(lbl.mapToGlobal(QPoint(0, 0)), lbl.size())
+        self.word_clicked.emit(lbl.word, lbl.display_word, lbl.context, g_rect, lbl)
+
+    def reposition(self) -> None:
+        parent = self.parentWidget()
+        if parent is None or not self.isVisible():
+            return
+
+        max_w = min(1200, max(320, int(parent.width() * 0.88)))
+        box_pad_h = 36
+        max_inner_w = max(220, max_w - box_pad_h)
+
+        single_w = self._flow.single_line_width()
+        cn_w = self._cn_lbl.sizeHint().width() if self._cn_lbl.isVisible() else 0
+        toolbar_w = self._toolbar.sizeHint().width() if self._toolbar.isVisible() else 0
+
+        desired_inner_w = min(max_inner_w, max(120, single_w, cn_w))
+        en_h = max(20, self._flow.heightForWidth(desired_inner_w))
+        self._en_container.setFixedSize(desired_inner_w, en_h)
+        self._flow.activate()
+
+        if self._cn_lbl.isVisible():
+            self._cn_lbl.setMaximumWidth(desired_inner_w)
+
+        self._box.setMaximumWidth(max_w)
+        self._box.adjustSize()
+        self.adjustSize()
+
+        w = max(self._box.sizeHint().width(), toolbar_w if self._toolbar.isVisible() else 0)
+        w = min(max_w, max(w, desired_inner_w + box_pad_h))
+        h = self.sizeHint().height()
+        self.resize(w, h)
+
+        margin = 14
+        min_x = margin
+        max_x = max(min_x, parent.width() - w - margin)
+        min_y = margin
+        max_y = max(min_y, parent.height() - h - margin)
+
+        if self._custom_pos is not None:
+            tx = round(min_x + self._custom_pos[0] * (max_x - min_x))
+            ty = round(min_y + self._custom_pos[1] * (max_y - min_y))
+            self.move(max(min_x, min(max_x, tx)), max(min_y, min(max_y, ty)))
+        else:
+            tx = (parent.width() - w) // 2
+            ty = max(min_y, parent.height() - h - self._controls_visible_offset)
+            self.move(max(min_x, min(max_x, tx)), ty)
+
+    def _move_clamped(self, target: QPoint) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        margin = 12
+        max_x = max(margin, parent.width() - self.width() - margin)
+        max_y = max(margin, parent.height() - self.height() - margin)
+        self.move(max(margin, min(max_x, target.x())), max(margin, min(max_y, target.y())))
+
+    def _commit_drag_position(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        margin = 14
+        min_x, max_x = margin, max(margin, parent.width() - self.width() - margin)
+        min_y, max_y = margin, max(margin, parent.height() - self.height() - margin)
+        avail_w = max_x - min_x
+        avail_h = max_y - min_y
+        xr = (self.x() - min_x) / avail_w if avail_w > 0 else 0.5
+        yr = (self.y() - min_y) / avail_h if avail_h > 0 else 1.0
+        pos = [round(min(1.0, max(0.0, xr)), 4), round(min(1.0, max(0.0, yr)), 4)]
+        self._custom_pos = pos
+        self._btn_reset.show()
+        self.position_changed.emit(pos)
+
+    def reset_position(self) -> None:
+        self._custom_pos = None
+        self._btn_reset.hide()
+        self.reposition()
+        self.position_changed.emit(None)

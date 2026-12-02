@@ -1,0 +1,632 @@
+"""Subtitle Studio Dialog: Search, Download, Load Local/Embedded Tracks, and Calibrate Timing."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from local_language_reactor.config import AppSettings
+from local_language_reactor.subtitles.calibrator import (
+    FPS_PRESETS,
+    align_cue_to_time,
+    apply_linear_transform,
+    clone_cues,
+    format_ms,
+    shift_cues,
+    two_point_calibrate,
+)
+from local_language_reactor.subtitles.models import SubtitleCue, SubtitleSearchResult, SubtitleTrack
+from local_language_reactor.subtitles.parser import save_subtitle_file
+from local_language_reactor.subtitles.searcher import SubtitleSearcher, suggest_search_query
+
+
+class SubtitleStudioDialog(QDialog):
+    """Unified dialog for searching, downloading, loading, and calibrating subtitles."""
+
+    _search_finished = Signal(list, list, str)  # results, notes, error
+    _download_finished = Signal(list, str)  # downloaded_paths, error
+
+    subtitle_files_downloaded = Signal(list)  # list[Path]
+    local_file_requested = Signal(str)
+    track_activate_requested = Signal(int)
+    rescan_tracks_requested = Signal()
+    calibrated_cues_applied = Signal(list)  # list[SubtitleCue]
+    seek_video_ms_requested = Signal(int)
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        download_fallback_dir: Path,
+        get_video_path: Callable[[], str],
+        get_video_time_ms: Callable[[], int],
+        get_tracks: Callable[[], tuple[list[SubtitleTrack], int]],
+        get_cues: Callable[[], tuple[list[SubtitleCue], list[SubtitleCue]]],
+        initial_tab: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("字幕中心 · 搜索 / 下载 / 加载 / 校准")
+        self.resize(880, 620)
+
+        self._settings = settings
+        self._download_fallback_dir = download_fallback_dir
+        self._get_video_path = get_video_path
+        self._get_video_time_ms = get_video_time_ms
+        self._get_tracks = get_tracks
+        self._get_cues = get_cues
+
+        self._search_results: list[SubtitleSearchResult] = []
+        self._orig_cues: list[SubtitleCue] = []
+        self._work_cues: list[SubtitleCue] = []
+        self._anchor1: tuple[int, int] | None = None  # (cue_idx, target_video_ms)
+        self._anchor2: tuple[int, int] | None = None
+
+        self._search_finished.connect(self._on_search_finished)
+        self._download_finished.connect(self._on_download_finished)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._build_search_tab(), "🔍 搜索与下载")
+        self._tabs.addTab(self._build_local_tab(), "📂 本地与内嵌轨道")
+        self._tabs.addTab(self._build_calibrate_tab(), "⏱ 字幕校准")
+        self._tabs.setCurrentIndex(max(0, min(2, initial_tab)))
+        root.addWidget(self._tabs, 1)
+
+        self._time_timer = QTimer(self)
+        self._time_timer.setInterval(200)
+        self._time_timer.timeout.connect(self._update_live_time)
+        self._time_timer.start()
+
+        self.refresh_state()
+
+    def refresh_state(self) -> None:
+        vp = self._get_video_path()
+        if vp:
+            self._search_input.setText(suggest_search_query(vp))
+            self._video_hint_lbl.setText(f"当前视频: {Path(vp).name}（支持指纹精确匹配）")
+            self._save_next_to_video_chk.setEnabled(True)
+        else:
+            self._video_hint_lbl.setText("未加载视频（可输入电影/剧集英文名搜索下载字幕）")
+            self._save_next_to_video_chk.setEnabled(False)
+
+        self._refresh_tracks_table()
+        orig, curr = self._get_cues()
+        self._orig_cues = clone_cues(orig)
+        self._work_cues = clone_cues(curr)
+        self._refresh_cal_table()
+
+    # -------------------- Tab 1: Search & Download --------------------
+    def _build_search_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        self._video_hint_lbl = QLabel()
+        self._video_hint_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        lay.addWidget(self._video_hint_lbl)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self._search_input = QLineEdit()
+        self._search_input.setPlaceholderText("输入影片英文名 / 剧集 S01E01，或直接点击搜索（自动匹配视频指纹）")
+        self._search_input.returnPressed.connect(self._start_search)
+
+        self._lang_combo = QComboBox()
+        self._lang_combo.addItem("全部语言", "all")
+        self._lang_combo.addItem("英文 (EN)", "en")
+        self._lang_combo.addItem("中文 / 双语", "zh")
+
+        self._btn_search = QPushButton("搜索字幕")
+        self._btn_search.setObjectName("primaryBtn")
+        self._btn_search.clicked.connect(self._start_search)
+
+        bar.addWidget(self._search_input, 1)
+        bar.addWidget(self._lang_combo)
+        bar.addWidget(self._btn_search)
+        lay.addLayout(bar)
+
+        self._search_status_lbl = QLabel("支持：迅雷字幕库指纹 + 射手指纹 + ASSRT(伪射手)，在设置中填 Key 可解锁 OpenSubtitles / SubDL")
+        self._search_status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11.5px;")
+        self._search_status_lbl.setWordWrap(True)
+        lay.addWidget(self._search_status_lbl)
+
+        self._res_table = QTableWidget(0, 5)
+        self._res_table.setHorizontalHeaderLabels(["来源", "字幕名称", "语言", "格式", "匹配/说明"])
+        self._res_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._res_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._res_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._res_table.verticalHeader().setVisible(False)
+        hdr = self._res_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self._res_table.doubleClicked.connect(lambda _idx: self._download_selected())
+        lay.addWidget(self._res_table, 1)
+
+        footer = QHBoxLayout()
+        self._save_next_to_video_chk = QCheckBox("保存到视频同目录（下次自动加载）")
+        self._save_next_to_video_chk.setChecked(True)
+        footer.addWidget(self._save_next_to_video_chk)
+        footer.addStretch(1)
+
+        self._btn_download = QPushButton("下载并立即加载")
+        self._btn_download.setObjectName("primaryBtn")
+        self._btn_download.clicked.connect(self._download_selected)
+        footer.addWidget(self._btn_download)
+        lay.addLayout(footer)
+        return tab
+
+    def _start_search(self) -> None:
+        query = self._search_input.text().strip()
+        vp = self._get_video_path()
+        if not query and not vp:
+            QMessageBox.information(self, "提示", "请先输入影片关键词，或先打开本地视频文件。")
+            return
+        lang = str(self._lang_combo.currentData() or "all")
+        self._btn_search.setEnabled(False)
+        self._btn_search.setText("搜索中...")
+        self._search_status_lbl.setText("正在并发检索指纹库与字幕站，请稍候...")
+
+        searcher = SubtitleSearcher(
+            opensubtitles_api_key=self._settings.opensubtitles_api_key,
+            assrt_token=self._settings.assrt_token,
+            subdl_api_key=self._settings.subdl_api_key,
+        )
+
+        def _worker() -> None:
+            try:
+                results, notes = searcher.search(query=query, video_path=vp or None, language=lang)
+                self._search_finished.emit(results, notes, "")
+            except Exception as exc:
+                self._search_finished.emit([], [], str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_search_finished(self, results: list, notes: list, error: str) -> None:
+        self._btn_search.setEnabled(True)
+        self._btn_search.setText("搜索字幕")
+        self._search_results = results
+
+        self._res_table.setRowCount(0)
+        for item in results:
+            row = self._res_table.rowCount()
+            self._res_table.insertRow(row)
+            self._res_table.setItem(row, 0, QTableWidgetItem(item.provider))
+            self._res_table.setItem(row, 1, QTableWidgetItem(item.title))
+            self._res_table.setItem(row, 2, QTableWidgetItem(item.language))
+            self._res_table.setItem(row, 3, QTableWidgetItem(item.fmt.upper()))
+            note = item.release or (f"★ {item.rating}" if item.rating else "")
+            self._res_table.setItem(row, 4, QTableWidgetItem(note))
+
+        if error:
+            self._search_status_lbl.setText(f"搜索出错: {error}")
+        elif not results:
+            detail = "；".join(notes) if notes else "无匹配结果"
+            self._search_status_lbl.setText(f"未搜到匹配字幕（{detail}）。建议尝试精简英文片名或切换“全部语言”。")
+        else:
+            self._search_status_lbl.setText(f"找到 {len(results)} 条字幕（{' · '.join(notes)}），双击或点击「下载并加载」。")
+
+    def _download_selected(self) -> None:
+        row = self._res_table.currentRow()
+        if not (0 <= row < len(self._search_results)):
+            QMessageBox.information(self, "提示", "请先在列表中选中一条字幕。")
+            return
+        item = self._search_results[row]
+        vp = self._get_video_path()
+        if vp and self._save_next_to_video_chk.isChecked():
+            target_dir = Path(vp).parent
+            preferred_stem = Path(vp).stem
+        else:
+            target_dir = self._download_fallback_dir
+            preferred_stem = ""
+
+        self._btn_download.setEnabled(False)
+        self._btn_download.setText("下载中...")
+        self._search_status_lbl.setText(f"正在从 {item.provider} 下载：{item.title} ...")
+
+        searcher = SubtitleSearcher(
+            opensubtitles_api_key=self._settings.opensubtitles_api_key,
+            assrt_token=self._settings.assrt_token,
+            subdl_api_key=self._settings.subdl_api_key,
+        )
+
+        def _worker() -> None:
+            try:
+                paths = searcher.download_to_directory(item, target_dir, preferred_stem=preferred_stem)
+                self._download_finished.emit(paths, "")
+            except Exception as exc:
+                self._download_finished.emit([], str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_download_finished(self, paths: list, error: str) -> None:
+        self._btn_download.setEnabled(True)
+        self._btn_download.setText("下载并立即加载")
+        if error:
+            self._search_status_lbl.setText(f"下载失败: {error}")
+            QMessageBox.warning(self, "下载失败", error)
+            return
+        names = ", ".join(p.name for p in paths)
+        self._search_status_lbl.setText(f"下载成功并已加载: {names}")
+        self.subtitle_files_downloaded.emit(paths)
+        self.refresh_state()
+
+    # -------------------- Tab 2: Local & Embedded Tracks --------------------
+    def _build_local_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        btn_row = QHBoxLayout()
+        btn_open = QPushButton("📂 选择并加载本地字幕 (.srt / .ass / .vtt / .sub)")
+        btn_open.setObjectName("primaryBtn")
+        btn_open.clicked.connect(self._browse_local_subtitle)
+
+        btn_rescan = QPushButton("↻ 重新扫描同目录与 MKV 内嵌字幕")
+        btn_rescan.clicked.connect(self._on_rescan_clicked)
+
+        btn_export = QPushButton("💾 导出当前字幕为 .srt")
+        btn_export.clicked.connect(self._export_current_srt)
+
+        btn_row.addWidget(btn_open)
+        btn_row.addWidget(btn_rescan)
+        btn_row.addWidget(btn_export)
+        lay.addLayout(btn_row)
+
+        self._tracks_table = QTableWidget(0, 5)
+        self._tracks_table.setHorizontalHeaderLabels(["状态", "轨道名称", "来源", "句数", "路径 / 轨道"])
+        self._tracks_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._tracks_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._tracks_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._tracks_table.verticalHeader().setVisible(False)
+        hdr = self._tracks_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._tracks_table.doubleClicked.connect(lambda _idx: self._activate_selected_track())
+        lay.addWidget(self._tracks_table, 1)
+
+        act_row = QHBoxLayout()
+        act_row.addStretch(1)
+        btn_activate = QPushButton("切换到选中字幕轨")
+        btn_activate.setObjectName("primaryBtn")
+        btn_activate.clicked.connect(self._activate_selected_track)
+        act_row.addWidget(btn_activate)
+        lay.addLayout(act_row)
+        return tab
+
+    def _browse_local_subtitle(self) -> None:
+        start_dir = str(Path(self._get_video_path()).parent) if self._get_video_path() else (self._settings.last_open_dir or "")
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择字幕文件",
+            start_dir,
+            "字幕文件 (*.srt *.ass *.ssa *.vtt *.sub);;所有文件 (*.*)",
+        )
+        if file_path:
+            self.local_file_requested.emit(file_path)
+            self.refresh_state()
+
+    def _on_rescan_clicked(self) -> None:
+        self.rescan_tracks_requested.emit()
+        self.refresh_state()
+
+    def _activate_selected_track(self) -> None:
+        row = self._tracks_table.currentRow()
+        tracks, _ = self._get_tracks()
+        if 0 <= row < len(tracks):
+            self.track_activate_requested.emit(row)
+            self.refresh_state()
+
+    def _refresh_tracks_table(self) -> None:
+        tracks, current_idx = self._get_tracks()
+        self._tracks_table.setRowCount(0)
+        for i, tr in enumerate(tracks):
+            row = self._tracks_table.rowCount()
+            self._tracks_table.insertRow(row)
+            self._tracks_table.setItem(row, 0, QTableWidgetItem("✔ 当前" if i == current_idx else ""))
+            self._tracks_table.setItem(row, 1, QTableWidgetItem(tr.title))
+            src_label = {"external": "本地文件", "embedded": "内嵌轨道", "downloaded": "在线下载"}.get(tr.source, tr.source)
+            self._tracks_table.setItem(row, 2, QTableWidgetItem(src_label))
+            self._tracks_table.setItem(row, 3, QTableWidgetItem(str(len(tr.cues))))
+            self._tracks_table.setItem(row, 4, QTableWidgetItem(tr.file_path or tr.track_id))
+
+    def _export_current_srt(self) -> None:
+        if not self._work_cues:
+            QMessageBox.information(self, "提示", "当前没有可导出的字幕。")
+            return
+        vp = self._get_video_path()
+        default_name = str(Path(vp).with_suffix(".srt")) if vp else "subtitle_calibrated.srt"
+        out_path, _ = QFileDialog.getSaveFileName(self, "导出字幕文件", default_name, "SRT 字幕 (*.srt);;ASS 字幕 (*.ass);;WebVTT (*.vtt)")
+        if not out_path:
+            return
+        save_subtitle_file(self._work_cues, out_path)
+        QMessageBox.information(self, "保存成功", f"已导出 {len(self._work_cues)} 条字幕至:\n{out_path}")
+
+    # -------------------- Tab 3: Subtitle Calibration --------------------
+    def _build_calibrate_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
+
+        # Live video time header
+        top_bar = QHBoxLayout()
+        self._live_time_lbl = QLabel("当前视频播放时间: 00:00.000")
+        self._live_time_lbl.setStyleSheet("color: #38bdf8; font-weight: 700; font-size: 13px;")
+        self._cal_summary_lbl = QLabel("待校准")
+        self._cal_summary_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        top_bar.addWidget(self._live_time_lbl)
+        top_bar.addStretch(1)
+        top_bar.addWidget(self._cal_summary_lbl)
+        lay.addLayout(top_bar)
+
+        # Tools grid
+        grid = QGridLayout()
+        grid.setSpacing(8)
+
+        # Box 1: Constant shift + 1-point anchor
+        g1 = QGroupBox("1. 整体平移 / 单点一键对齐")
+        g1_lay = QVBoxLayout(g1)
+        g1_lay.setSpacing(6)
+
+        nudge_row = QHBoxLayout()
+        for label, ms in (("-5s", -5000), ("-1s", -1000), ("-0.5s", -500), ("-0.1s", -100), ("+0.1s", 100), ("+0.5s", 500), ("+1s", 1000), ("+5s", 5000)):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _chk=False, d=ms: self._shift_work_cues(d))
+            nudge_row.addWidget(b)
+        g1_lay.addLayout(nudge_row)
+
+        custom_row = QHBoxLayout()
+        self._shift_spin = QSpinBox()
+        self._shift_spin.setRange(-600000, 600000)
+        self._shift_spin.setSingleStep(100)
+        self._shift_spin.setSuffix(" ms")
+        btn_apply_shift = QPushButton("应用平移量")
+        btn_apply_shift.clicked.connect(lambda: self._shift_work_cues(self._shift_spin.value()))
+
+        btn_align_one = QPushButton("🎯 将选中句对齐到当前播放时间")
+        btn_align_one.setObjectName("primaryBtn")
+        btn_align_one.clicked.connect(self._align_selected_to_video)
+
+        custom_row.addWidget(self._shift_spin)
+        custom_row.addWidget(btn_apply_shift)
+        custom_row.addWidget(btn_align_one, 1)
+        g1_lay.addLayout(custom_row)
+        grid.addWidget(g1, 0, 0)
+
+        # Box 2: Two-point linear stretch / FPS conversion
+        g2 = QGroupBox("2. 双点线性校准 / 帧率拉伸 (解决越往后越不同步)")
+        g2_lay = QVBoxLayout(g2)
+        g2_lay.setSpacing(6)
+
+        a_row = QHBoxLayout()
+        self._a1_lbl = QLabel("点1(片头): 未设")
+        self._a1_lbl.setStyleSheet("font-size: 11.5px; color: #cbd5e1;")
+        btn_set_a1 = QPushButton("选中句+当前时间设为点1")
+        btn_set_a1.clicked.connect(lambda: self._set_anchor(1))
+        a_row.addWidget(self._a1_lbl, 1)
+        a_row.addWidget(btn_set_a1)
+        g2_lay.addLayout(a_row)
+
+        b_row = QHBoxLayout()
+        self._a2_lbl = QLabel("点2(片尾): 未设")
+        self._a2_lbl.setStyleSheet("font-size: 11.5px; color: #cbd5e1;")
+        btn_set_a2 = QPushButton("选中句+当前时间设为点2")
+        btn_set_a2.clicked.connect(lambda: self._set_anchor(2))
+        b_row.addWidget(self._a2_lbl, 1)
+        b_row.addWidget(btn_set_a2)
+        g2_lay.addLayout(b_row)
+
+        fps_row = QHBoxLayout()
+        self._fps_combo = QComboBox()
+        for label, ratio in FPS_PRESETS:
+            self._fps_combo.addItem(label, ratio)
+        btn_fps = QPushButton("应用帧率")
+        btn_fps.clicked.connect(self._apply_fps_preset)
+        btn_two_pt = QPushButton("计算并应用双点拉伸")
+        btn_two_pt.setObjectName("primaryBtn")
+        btn_two_pt.clicked.connect(self._apply_two_point)
+        fps_row.addWidget(self._fps_combo, 1)
+        fps_row.addWidget(btn_fps)
+        fps_row.addWidget(btn_two_pt)
+        g2_lay.addLayout(fps_row)
+        grid.addWidget(g2, 0, 1)
+
+        lay.addLayout(grid)
+
+        # Preview table + search filter
+        filter_row = QHBoxLayout()
+        self._cal_filter = QLineEdit()
+        self._cal_filter.setPlaceholderText("筛选台词以快速定位校准句（双击某行可跳转视频到该句）...")
+        self._cal_filter.textChanged.connect(self._refresh_cal_table)
+        filter_row.addWidget(self._cal_filter)
+        lay.addLayout(filter_row)
+
+        self._cal_table = QTableWidget(0, 5)
+        self._cal_table.setHorizontalHeaderLabels(["#", "原时间", "校准后时间", "偏移", "字幕文本"])
+        self._cal_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._cal_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._cal_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._cal_table.verticalHeader().setVisible(False)
+        hdr = self._cal_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self._cal_table.doubleClicked.connect(self._on_cal_row_dblclick)
+        lay.addWidget(self._cal_table, 1)
+
+        # Bottom action buttons
+        bot = QHBoxLayout()
+        btn_reset = QPushButton("↺ 重置为原始时间轴")
+        btn_reset.clicked.connect(self._reset_calibration)
+        btn_save_srt = QPushButton("💾 保存校准后字幕 (.srt)")
+        btn_save_srt.clicked.connect(self._export_current_srt)
+        btn_apply_live = QPushButton("✔ 应用到当前播放器")
+        btn_apply_live.setObjectName("primaryBtn")
+        btn_apply_live.clicked.connect(self._apply_to_player)
+
+        bot.addWidget(btn_reset)
+        bot.addStretch(1)
+        bot.addWidget(btn_save_srt)
+        bot.addWidget(btn_apply_live)
+        lay.addLayout(bot)
+        return tab
+
+    def _update_live_time(self) -> None:
+        ms = self._get_video_time_ms()
+        self._live_time_lbl.setText(f"当前视频播放时间: {format_ms(ms)} ({ms} ms)")
+
+    def _selected_cue_index(self) -> int:
+        row = self._cal_table.currentRow()
+        if row < 0:
+            return -1
+        item = self._cal_table.item(row, 0)
+        if item is None:
+            return -1
+        try:
+            return int(item.data(Qt.ItemDataRole.UserRole))
+        except Exception:
+            return -1
+
+    def _on_cal_row_dblclick(self) -> None:
+        idx = self._selected_cue_index()
+        if 0 <= idx < len(self._work_cues):
+            self.seek_video_ms_requested.emit(self._work_cues[idx].start_ms)
+
+    def _shift_work_cues(self, delta_ms: int) -> None:
+        if not self._work_cues or delta_ms == 0:
+            return
+        self._work_cues = shift_cues(self._work_cues, delta_ms)
+        self._refresh_cal_table()
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+
+    def _align_selected_to_video(self) -> None:
+        idx = self._selected_cue_index()
+        if idx < 0:
+            QMessageBox.information(self, "提示", "请先在下表选中需要对齐的那句台词。")
+            return
+        now_ms = self._get_video_time_ms()
+        self._work_cues, delta = align_cue_to_time(self._work_cues, idx, now_ms)
+        self._cal_summary_lbl.setText(f"已单点对齐第 {idx + 1} 句（整体偏移 {delta:+d} ms）")
+        self._refresh_cal_table()
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+
+    def _set_anchor(self, which: int) -> None:
+        idx = self._selected_cue_index()
+        if idx < 0:
+            QMessageBox.information(self, "提示", "请先在下方字幕表中选中对应台词，再点击设置锚点。")
+            return
+        vid_ms = self._get_video_time_ms()
+        if which == 1:
+            self._anchor1 = (idx, vid_ms)
+            self._a1_lbl.setText(f"点1: #{idx + 1} → {format_ms(vid_ms)}")
+        else:
+            self._anchor2 = (idx, vid_ms)
+            self._a2_lbl.setText(f"点2: #{idx + 1} → {format_ms(vid_ms)}")
+
+    def _apply_two_point(self) -> None:
+        if not self._anchor1 or not self._anchor2:
+            QMessageBox.information(self, "提示", "请先分别在片头和片尾附近设置点1和点2。")
+            return
+        try:
+            new_cues, scale, offset_ms = two_point_calibrate(
+                self._work_cues,
+                self._anchor1[0],
+                self._anchor1[1],
+                self._anchor2[0],
+                self._anchor2[1],
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "无法计算双点拉伸", str(exc))
+            return
+        self._work_cues = new_cues
+        self._cal_summary_lbl.setText(f"双点拉伸已应用: 倍率 {scale:.5f}, 偏移 {offset_ms:+d} ms")
+        self._refresh_cal_table()
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+
+    def _apply_fps_preset(self) -> None:
+        if not self._work_cues:
+            return
+        ratio = float(self._fps_combo.currentData() or 1.0)
+        self._work_cues = apply_linear_transform(self._work_cues, offset_ms=0, scale=ratio)
+        self._cal_summary_lbl.setText(f"已应用帧率缩放 ({ratio:.5f})")
+        self._refresh_cal_table()
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+
+    def _reset_calibration(self) -> None:
+        self._work_cues = clone_cues(self._orig_cues)
+        self._anchor1 = None
+        self._anchor2 = None
+        self._a1_lbl.setText("点1(片头): 未设")
+        self._a2_lbl.setText("点2(片尾): 未设")
+        self._cal_summary_lbl.setText("已恢复原始时间轴")
+        self._refresh_cal_table()
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+
+    def _apply_to_player(self) -> None:
+        self.calibrated_cues_applied.emit(clone_cues(self._work_cues))
+        self._cal_summary_lbl.setText("已实时同步到播放器")
+
+    def _refresh_cal_table(self) -> None:
+        query = self._cal_filter.text().strip().lower()
+        self._cal_table.setRowCount(0)
+        shown = 0
+        for idx, cue in enumerate(self._work_cues):
+            if query and query not in cue.text.lower():
+                continue
+            orig_start = self._orig_cues[idx].start_ms if idx < len(self._orig_cues) else cue.start_ms
+            diff = cue.start_ms - orig_start
+            row = self._cal_table.rowCount()
+            self._cal_table.insertRow(row)
+
+            num_item = QTableWidgetItem(str(idx + 1))
+            num_item.setData(Qt.ItemDataRole.UserRole, idx)
+            self._cal_table.setItem(row, 0, num_item)
+            self._cal_table.setItem(row, 1, QTableWidgetItem(format_ms(orig_start)))
+            self._cal_table.setItem(row, 2, QTableWidgetItem(format_ms(cue.start_ms)))
+            self._cal_table.setItem(row, 3, QTableWidgetItem(f"{diff:+d} ms"))
+            self._cal_table.setItem(row, 4, QTableWidgetItem(cue.text))
+            shown += 1
+            if shown >= 500 and not query:
+                # Keep table fast on full 3000-line movies; searching reveals any cue
+                break
+
+        if self._work_cues and self._orig_cues:
+            d0 = self._work_cues[0].start_ms - self._orig_cues[0].start_ms
+            self._cal_summary_lbl.setText(f"共 {len(self._work_cues)} 句（首句相对原轴 {d0:+d} ms）")
