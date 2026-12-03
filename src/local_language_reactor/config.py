@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Local Language Reactor"
+APP_ID = "LocalLanguageReactor.Player.1"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BIN_DIR = PROJECT_ROOT / "bin"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+APP_ICON_PATH = ASSETS_DIR / "app_icon.ico"
 
 
 def get_app_data_dir() -> Path:

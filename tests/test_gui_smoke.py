@@ -119,6 +119,9 @@ def test_main_window_and_dialogs_smoke(tmp_path, monkeypatch):
 def test_app_opens_maximized(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     import local_language_reactor.app as app_mod
+    from local_language_reactor.config import APP_ICON_PATH
+
+    assert APP_ICON_PATH.is_file()
 
     created: list[MainWindow] = []
     orig_cls = app_mod.MainWindow
@@ -131,6 +134,10 @@ def test_app_opens_maximized(tmp_path, monkeypatch):
                 win = created[0]
                 state["maximized"] = win.isMaximized()
                 state["normal_size"] = (win.normalGeometry().width(), win.normalGeometry().height())
+                state["win_icon_valid"] = not win.windowIcon().isNull()
+                inst = QApplication.instance()
+                state["app_icon_valid"] = inst is not None and not inst.windowIcon().isNull()
+                state["icon_sizes"] = {(s.width(), s.height()) for s in win.windowIcon().availableSizes()}
                 win.close()
         finally:
             inst = QApplication.instance()
@@ -149,6 +156,9 @@ def test_app_opens_maximized(tmp_path, monkeypatch):
     assert rc == 0
     assert state.get("maximized") is True
     assert state.get("normal_size") == (1320, 780)
+    assert state.get("win_icon_valid") is True
+    assert state.get("app_icon_valid") is True
+    assert {(16, 16), (32, 32), (256, 256)}.issubset(state.get("icon_sizes", set()))
 
 
 def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):

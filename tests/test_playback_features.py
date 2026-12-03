@@ -760,3 +760,153 @@ def test_fullscreen_cursor_real_timer_and_close_cleanup(tmp_path, monkeypatch):
     finally:
         app.removeEventFilter(blocker)
         win.close()
+
+
+def test_blank_stage_left_click_toggles_play_pause_and_guards_interactions(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    video = tmp_path / "click_demo.mp4"
+    video.write_bytes(b"")
+    _write_srt(
+        tmp_path / "click_demo.srt",
+        [("00:00:01,000", "00:00:05,000", "Hello interactive world.")],
+    )
+
+    win = MainWindow()
+    try:
+        win.resize(1200, 720)
+        win.show()
+        QApplication.processEvents()
+
+        paused = [False]
+        monkeypatch.setattr(win._video_widget, "load_video", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
+        monkeypatch.setattr(win._video_widget, "is_paused", lambda: paused[0])
+
+        def _set_paused(val: bool) -> None:
+            paused[0] = bool(val)
+            win._on_video_pause_changed(paused[0])
+
+        def _toggle_pause() -> bool:
+            _set_paused(not paused[0])
+            return paused[0]
+
+        monkeypatch.setattr(win._video_widget, "set_paused", _set_paused)
+        monkeypatch.setattr(win._video_widget, "toggle_pause", _toggle_pause)
+        monkeypatch.setattr(win.dict_service, "_fetch_json", lambda _url: None)
+
+        # Before a video is loaded, clicking blank stage does nothing
+        blank_pt = QPoint(win._video_widget.width() // 2, 120)
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is False
+
+        win.open_video_file(video)
+        win._on_video_position(2000)
+        QApplication.processEvents()
+
+        # Left-click blank area pauses then resumes
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is True
+        assert win._btn_play.text() == "▶ 播放"
+
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is False
+        assert win._btn_play.text() == "⏸ 暂停"
+
+        # Right-click blank area does NOT toggle play/pause
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.RightButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is False
+
+        # Dragging on blank area does NOT toggle play/pause
+        drag_end = blank_pt + QPoint(40, 20)
+        QTest.mousePress(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        drag_move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(drag_end),
+            QPointF(win._video_widget.mapToGlobal(drag_end)),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win._video_widget, drag_move)
+        QTest.mouseRelease(win._video_widget, Qt.MouseButton.LeftButton, pos=drag_end)
+        QApplication.processEvents()
+        assert paused[0] is False
+
+        # Clicking subtitle overlay box (drag area) or toolbar button does NOT toggle play/pause
+        assert win._overlay.isVisible()
+        box_pt = QPoint(6, 6)
+        QTest.mouseClick(win._overlay._box, Qt.MouseButton.LeftButton, pos=box_pt)
+        QApplication.processEvents()
+        assert paused[0] is False
+
+        win._overlay._toolbar.show()
+        QApplication.processEvents()
+        QTest.mouseClick(win._overlay._btn_cn, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert paused[0] is False
+        assert win.settings.show_line_translation is True
+
+        # Clicking a word token triggers dictionary lookup & auto-pause; blank-area click dismisses tooltip and resumes
+        word_lbl = win._overlay._word_widgets[0]
+        QTest.mouseClick(word_lbl, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert win._tooltip_visible is True
+        assert win._paused_by_click is True
+        assert paused[0] is True
+
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert win._tooltip_visible is False
+        assert paused[0] is False
+
+        # If user manually paused first, clicking blank area while tooltip is open only closes tooltip (stays paused)
+        _set_paused(True)
+        QTest.mouseClick(word_lbl, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert win._tooltip_visible is True
+        assert win._paused_by_click is False
+        assert paused[0] is True
+
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert win._tooltip_visible is False
+        assert paused[0] is True
+
+        # Next blank-area click resumes playback
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is False
+
+        # Double-clicking blank area toggles fullscreen and preserves play/pause state (playing -> playing)
+        dclick_pt = blank_pt + QPoint(80, 30)
+        QTest.mousePress(win._video_widget, Qt.MouseButton.LeftButton, pos=dclick_pt)
+        QTest.mouseRelease(win._video_widget, Qt.MouseButton.LeftButton, pos=dclick_pt)
+        QTest.mouseDClick(win._video_widget, Qt.MouseButton.LeftButton, pos=dclick_pt)
+        QTest.mouseRelease(win._video_widget, Qt.MouseButton.LeftButton, pos=dclick_pt)
+        QApplication.processEvents()
+        assert win._is_fullscreen is True
+        assert paused[0] is False
+
+        # Clicking blank area in fullscreen toggles pause
+        fs_blank_pt = QPoint(win._video_widget.width() // 2, 120)
+        QTest.mouseClick(win._video_widget, Qt.MouseButton.LeftButton, pos=fs_blank_pt)
+        QApplication.processEvents()
+        assert paused[0] is True
+
+        # Double-clicking blank area while paused exits fullscreen and preserves paused state (paused -> paused)
+        fs_dclick_pt = fs_blank_pt + QPoint(80, 30)
+        QTest.mousePress(win._video_widget, Qt.MouseButton.LeftButton, pos=fs_dclick_pt)
+        QTest.mouseRelease(win._video_widget, Qt.MouseButton.LeftButton, pos=fs_dclick_pt)
+        QTest.mouseDClick(win._video_widget, Qt.MouseButton.LeftButton, pos=fs_dclick_pt)
+        QTest.mouseRelease(win._video_widget, Qt.MouseButton.LeftButton, pos=fs_dclick_pt)
+        QApplication.processEvents()
+        assert win._is_fullscreen is False
+        assert paused[0] is True
+    finally:
+        win.close()

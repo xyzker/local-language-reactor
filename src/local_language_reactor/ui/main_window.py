@@ -49,7 +49,7 @@ from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone
 from local_language_reactor.subtitles.extract import extract_mkv_text_subtitles
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 from local_language_reactor.subtitles.parser import SUBTITLE_EXTENSIONS, discover_local_subtitles, load_subtitle_file
-from local_language_reactor.ui import enable_mouse_tracking
+from local_language_reactor.ui import enable_mouse_tracking, load_app_icon
 from local_language_reactor.ui.overlay import SubtitleOverlay
 from local_language_reactor.ui.settings_dialog import SettingsVocabDialog
 from local_language_reactor.ui.sidebar import TranscriptSidebar, format_timestamp
@@ -157,13 +157,16 @@ class VideoStage(QWidget):
     """Container holding MpvVideoWidget and the floating SubtitleOverlay."""
 
     resized = Signal()
-    double_clicked = Signal()
+    clicked = Signal(QPoint)
+    double_clicked = Signal(QPoint)
 
     def __init__(self, video_widget: MpvVideoWidget, overlay: SubtitleOverlay, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
         self.video_widget = video_widget
         self.overlay = overlay
+        self._left_press_pos: QPoint | None = None
+        self._ignore_next_release = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -198,9 +201,41 @@ class VideoStage(QWidget):
         self.overlay.reposition()
         self.resized.emit()
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._ignore_next_release = False
+            self._left_press_pos = event.position().toPoint()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._ignore_next_release:
+                self._ignore_next_release = False
+                self._left_press_pos = None
+                event.accept()
+                return
+            press_pos = self._left_press_pos
+            self._left_press_pos = None
+            if press_pos is not None:
+                release_pos = event.position().toPoint()
+                if (
+                    self.rect().contains(release_pos)
+                    and (release_pos - press_pos).manhattanLength() <= QApplication.startDragDistance()
+                ):
+                    self.clicked.emit(release_pos)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self.double_clicked.emit()
+            self._ignore_next_release = True
+            self._left_press_pos = None
+            self.double_clicked.emit(event.position().toPoint())
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
 
     def _center_empty_banner(self) -> None:
@@ -223,6 +258,12 @@ class MainWindow(QMainWindow):
     def __init__(self, initial_video: str = "") -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+            inst = QApplication.instance()
+            if inst is not None and inst.windowIcon().isNull():
+                inst.setWindowIcon(app_icon)
         self.resize(1320, 780)
         self.setAcceptDrops(True)
 
@@ -258,6 +299,11 @@ class MainWindow(QMainWindow):
         self._tooltip_pinned = False
         self._paused_by_hover = False
         self._paused_by_click = False
+        self._tooltip_dismissed_on_press = False
+        self._tooltip_dismissed_was_auto_paused = False
+        self._last_stage_click_ts = 0.0
+        self._last_stage_click_pos = QPoint()
+        self._last_stage_click_prev_paused: bool | None = None
         self._lookup_seq = 0
         self._tooltip_anchor_rect = QRect()
         self._hover_word_args: tuple[str, str, str, QRect] | None = None
@@ -503,7 +549,8 @@ class MainWindow(QMainWindow):
         self._video_widget.pause_changed.connect(self._on_video_pause_changed)
         self._video_widget.file_loaded.connect(self._on_video_file_loaded)
         self._video_widget.mpv_sub_text_changed.connect(self._on_mpv_sub_fallback)
-        self._stage.double_clicked.connect(self.toggle_fullscreen)
+        self._stage.clicked.connect(self._on_stage_clicked)
+        self._stage.double_clicked.connect(self._on_stage_double_clicked)
 
         # Control bar
         self._btn_play.clicked.connect(self._toggle_play_pause)
@@ -931,11 +978,54 @@ class MainWindow(QMainWindow):
             self._sync_subtitle()
 
     def _toggle_play_pause(self) -> None:
+        self._last_stage_click_prev_paused = None
         if not self._video_path:
             return
         self._paused_by_hover = False
         self._paused_by_click = False
         self._video_widget.toggle_pause()
+
+    def _on_stage_clicked(self, pos: QPoint) -> None:
+        if not self._video_path:
+            self._tooltip_dismissed_on_press = False
+            self._tooltip_dismissed_was_auto_paused = False
+            return
+
+        if self._tooltip_dismissed_on_press:
+            was_auto_paused = self._tooltip_dismissed_was_auto_paused
+            self._tooltip_dismissed_on_press = False
+            self._tooltip_dismissed_was_auto_paused = False
+            if was_auto_paused:
+                prev_paused = self._video_widget.is_paused()
+                self._paused_by_hover = False
+                self._paused_by_click = False
+                self._video_widget.set_paused(False)
+                self._last_stage_click_ts = time.monotonic()
+                self._last_stage_click_pos = QPoint(pos)
+                self._last_stage_click_prev_paused = prev_paused
+                return
+            if self._video_widget.is_paused():
+                self._last_stage_click_prev_paused = None
+                return
+
+        prev_paused = self._video_widget.is_paused()
+        self._toggle_play_pause()
+        self._last_stage_click_ts = time.monotonic()
+        self._last_stage_click_pos = QPoint(pos)
+        self._last_stage_click_prev_paused = prev_paused
+
+    def _on_stage_double_clicked(self, pos: QPoint) -> None:
+        if (
+            self._video_path
+            and self._last_stage_click_prev_paused is not None
+            and (time.monotonic() - self._last_stage_click_ts) * 1000.0 <= QApplication.doubleClickInterval()
+            and (pos - self._last_stage_click_pos).manhattanLength() <= QApplication.startDragDistance()
+        ):
+            self._paused_by_hover = False
+            self._paused_by_click = False
+            self._video_widget.set_paused(self._last_stage_click_prev_paused)
+        self._last_stage_click_prev_paused = None
+        self.toggle_fullscreen()
 
     def _on_seek_pressed(self) -> None:
         self._slider_dragging = True
@@ -1112,6 +1202,8 @@ class MainWindow(QMainWindow):
 
         self._tooltip_visible = True
         self._tooltip_pinned = pinned
+        self._tooltip_dismissed_on_press = False
+        self._tooltip_dismissed_was_auto_paused = False
         self._current_lookup_context = context
         self._tooltip_anchor_rect = anchor_global_rect
         self._lookup_seq += 1
@@ -1726,17 +1818,30 @@ class MainWindow(QMainWindow):
                     self._fs_cursor_hide_timer.stop()
                     self._last_fs_mouse_global_pos = None
 
-        if event.type() == QEvent.Type.MouseButtonPress and self._tooltip_visible:
+        if event.type() == QEvent.Type.MouseButtonPress:
             me = event
             if isinstance(me, QMouseEvent):
-                gp = me.globalPosition().toPoint()
-                local_tt = self._tooltip.mapFromGlobal(gp)
-                if not self._tooltip.rect().contains(local_tt):
-                    w = QApplication.widgetAt(gp)
-                    is_sidebar_viewport = w is self._sidebar._list_view.viewport()
-                    is_word_label = bool(getattr(w, "word", ""))
-                    if not is_sidebar_viewport and not is_word_label:
-                        self._hide_tooltip(resume=False)
+                if self._tooltip_visible:
+                    gp = me.globalPosition().toPoint()
+                    local_tt = self._tooltip.mapFromGlobal(gp)
+                    if not self._tooltip.rect().contains(local_tt):
+                        w = QApplication.widgetAt(gp)
+                        is_sidebar_viewport = w is self._sidebar._list_view.viewport()
+                        is_word_label = bool(getattr(w, "word", ""))
+                        if not is_sidebar_viewport and not is_word_label:
+                            stage_hit = (
+                                me.button() == Qt.MouseButton.LeftButton
+                                and isinstance(obj, QWidget)
+                                and (obj is self._stage or self._stage.isAncestorOf(obj))
+                            )
+                            self._tooltip_dismissed_on_press = stage_hit
+                            self._tooltip_dismissed_was_auto_paused = bool(
+                                stage_hit and (self._paused_by_hover or self._paused_by_click)
+                            )
+                            self._hide_tooltip(resume=False)
+                elif obj is not self._stage or me.button() != Qt.MouseButton.LeftButton:
+                    self._tooltip_dismissed_on_press = False
+                    self._tooltip_dismissed_was_auto_paused = False
 
         if event.type() == QEvent.Type.KeyPress and self.isActiveWindow():
             ke = event
