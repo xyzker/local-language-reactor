@@ -593,6 +593,13 @@ class MainWindow(QMainWindow):
         act_sub_cal.triggered.connect(lambda: self.open_subtitle_studio(2))
         sub_menu.addAction(act_sub_cal)
 
+        play_menu = mb.addMenu("播放(&P)")
+        act_fix_audio = QAction("重新连接音频输出", self)
+        act_fix_audio.setShortcut("Ctrl+Alt+A")
+        act_fix_audio.setToolTip("暂停很久后恢复播放没有声音时，重新初始化音频输出")
+        act_fix_audio.triggered.connect(lambda _checked=False: self._video_widget.restart_audio_output())
+        play_menu.addAction(act_fix_audio)
+
         learn_menu = mb.addMenu("学习(&L)")
         act_vocab = QAction("生词本与导出 CSV...", self)
         act_vocab.setShortcut("Ctrl+B")

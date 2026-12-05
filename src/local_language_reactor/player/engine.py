@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtGui import QOpenGLContext
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -35,6 +36,19 @@ def _get_gl_proc_address(_ctx: object, name: bytes) -> int:
     return int(addr) if addr else 0
 
 
+# libmpv's WASAPI output calls IAudioClient_Stop() when playback is paused and only
+# IAudioClient_Start() when it resumes (audio/out/ao_wasapi.c). Windows may expire or
+# invalidate that audio session during a long pause; Start() then fails, mpv only logs
+# the error, and playback resumes silently. Toggling the audio track forces libmpv to
+# tear down the old AO and open a fresh WASAPI session.
+AUDIO_RESUME_REINIT_SEC = 30.0
+AUDIO_RESUME_CHECK_DELAY_MS = 700
+AUDIO_RESUME_REINIT_DELAY_MS = 200
+AUDIO_DEVICE_CHECK_DELAY_MS = 900
+AUDIO_AID_RESTORE_DELAY_MS = 150
+AUDIO_REINIT_COOLDOWN_SEC = 2.0
+
+
 class MpvVideoWidget(QOpenGLWidget):
     """Hardware-accelerated libmpv video surface compatible with translucent Qt overlays."""
 
@@ -45,6 +59,7 @@ class MpvVideoWidget(QOpenGLWidget):
     file_loaded = Signal(str)
     tracks_changed = Signal(list)
     mpv_sub_text_changed = Signal(str)
+    _audio_check_requested = Signal(int, bool)  # delay_ms, force_reinit
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -55,6 +70,19 @@ class MpvVideoWidget(QOpenGLWidget):
         self._gl_proc_fn = None
         self._is_shutting_down = False
         self._current_path = ""
+
+        # Audio self-healing state (long-pause WASAPI session recovery).
+        self._has_audio_track = False
+        self._paused_since: float | None = None
+        self._reopen_aid_target: object | None = None
+        self._audio_force_next = False
+        self._last_audio_reinit_ts = 0.0
+        self._audio_check_timer = QTimer(self)
+        self._audio_check_timer.setSingleShot(True)
+        self._audio_check_timer.timeout.connect(self._check_audio_output)
+        self._audio_restore_timer = QTimer(self)
+        self._audio_restore_timer.setSingleShot(True)
+        self._audio_restore_timer.timeout.connect(self._restore_audio_track)
 
         self.mpv = mpv.MPV(
             vo="libmpv",
@@ -69,9 +97,13 @@ class MpvVideoWidget(QOpenGLWidget):
             input_vo_keyboard="no",
             sub_auto="no",  # We manage subtitles via our interactive overlay & explicit track selection
             sub_visibility="no",
+            # Never disable the audio track when the endpoint briefly disappears (e.g. the
+            # monitor sleeps). Keeping it on ao/null lets us reopen it once the device is back.
+            audio_fallback_to_null="yes",
         )
 
         self._frame_ready.connect(self._schedule_gl_update, Qt.ConnectionType.QueuedConnection)
+        self._audio_check_requested.connect(self._schedule_audio_check, Qt.ConnectionType.QueuedConnection)
         self._bind_observers()
 
     def _bind_observers(self) -> None:
@@ -87,13 +119,24 @@ class MpvVideoWidget(QOpenGLWidget):
 
         @self.mpv.property_observer("pause")
         def _on_pause(_name, val) -> None:
-            if not self._is_shutting_down and val is not None:
-                self.pause_changed.emit(bool(val))
+            self._handle_pause_property(val)
 
         @self.mpv.property_observer("track-list")
         def _on_tracks(_name, val) -> None:
-            if not self._is_shutting_down and isinstance(val, list):
-                self.tracks_changed.emit(val)
+            if self._is_shutting_down or not isinstance(val, list):
+                return
+            had_audio_track = self._has_audio_track
+            self._has_audio_track = any(
+                isinstance(track, dict) and str(track.get("type") or "") == "audio" for track in val
+            )
+            if self._has_audio_track and not had_audio_track:
+                self._audio_check_requested.emit(AUDIO_DEVICE_CHECK_DELAY_MS, False)
+            self.tracks_changed.emit(val)
+
+        @self.mpv.property_observer("audio-device-list")
+        def _on_audio_devices(_name, _val) -> None:
+            if not self._is_shutting_down:
+                self._audio_check_requested.emit(AUDIO_DEVICE_CHECK_DELAY_MS, False)
 
         @self.mpv.property_observer("sub-text")
         def _on_sub_text(_name, val) -> None:
@@ -103,6 +146,7 @@ class MpvVideoWidget(QOpenGLWidget):
         @self.mpv.event_callback("file-loaded")
         def _on_file_loaded(_event) -> None:
             if not self._is_shutting_down:
+                self._audio_check_requested.emit(AUDIO_DEVICE_CHECK_DELAY_MS, False)
                 self.file_loaded.emit(self._current_path)
 
     def initializeGL(self) -> None:
@@ -146,6 +190,19 @@ class MpvVideoWidget(QOpenGLWidget):
             return
         resolved = str(Path(path).resolve())
         self._current_path = resolved
+        # Always start the new file with automatic audio-track selection: a lost endpoint or
+        # an in-flight re-init may have left aid=no behind (libmpv keeps it across loadfile).
+        self._audio_restore_timer.stop()
+        self._reopen_aid_target = None
+        try:
+            self.mpv.aid = "auto"
+        except Exception:
+            pass
+        self._has_audio_track = False
+        self._paused_since = None
+        self._audio_force_next = False
+        self._last_audio_reinit_ts = 0.0
+        self._audio_check_timer.stop()
         if start_ms > 0:
             self.mpv.loadfile(resolved, start=f"{start_ms / 1000.0:.3f}")
         else:
@@ -172,6 +229,122 @@ class MpvVideoWidget(QOpenGLWidget):
         next_state = not self.is_paused()
         self.set_paused(next_state)
         return next_state
+
+    # -------------------- Audio output self-healing --------------------
+    def _handle_pause_property(self, val, now: float | None = None) -> None:
+        """Track pause duration and re-validate the audio session on resume."""
+        if self._is_shutting_down or val is None:
+            return
+        paused = bool(val)
+        now = time.monotonic() if now is None else now
+        if paused:
+            self._paused_since = now
+        else:
+            since = self._paused_since
+            self._paused_since = None
+            paused_for = (now - since) if since is not None else 0.0
+            force = paused_for >= AUDIO_RESUME_REINIT_SEC
+            delay = AUDIO_RESUME_REINIT_DELAY_MS if force else AUDIO_RESUME_CHECK_DELAY_MS
+            self._audio_check_requested.emit(delay, force)
+        self.pause_changed.emit(paused)
+
+    def _schedule_audio_check(self, delay_ms: int, force: bool = False) -> None:
+        if self._is_shutting_down:
+            return
+        self._audio_force_next = self._audio_force_next or force
+        if force or not self._audio_check_timer.isActive():
+            self._audio_check_timer.start(max(100, int(delay_ms)))
+
+    def _audio_output_healthy(self) -> bool:
+        if not self._mpv_ready():
+            return True
+        try:
+            aid = self.mpv.aid
+            if aid in (None, False, "no"):
+                return False
+            current_ao = self.mpv.current_ao
+            out_params = self.mpv.audio_out_params
+        except Exception:
+            return True
+        return bool(current_ao) and current_ao != "null" and bool(out_params)
+
+    def _has_audio_output_device(self) -> bool:
+        try:
+            devices = self.mpv.audio_device_list
+        except Exception:
+            return True
+        if not isinstance(devices, list):
+            return True
+        for device in devices:
+            name = str((device or {}).get("name") or "")
+            if name and name != "auto":
+                return True
+        return False
+
+    def _check_audio_output(self) -> None:
+        if self._is_shutting_down:
+            return
+        if not self._current_path or not self._has_audio_track:
+            self._audio_force_next = False
+            return
+        if not self._mpv_ready() or self.is_paused():
+            # Keep a pending forced re-init: the audio session is only re-opened on resume.
+            return
+        try:
+            if self.mpv.eof_reached:
+                self._audio_force_next = False
+                return
+        except Exception:
+            pass
+        force = self._audio_force_next
+        if not force and self._audio_output_healthy():
+            return
+        if not self._has_audio_output_device():
+            return
+        now = time.monotonic()
+        if now - self._last_audio_reinit_ts < AUDIO_REINIT_COOLDOWN_SEC:
+            self._audio_force_next = False
+            return
+        self._audio_force_next = False
+        self._last_audio_reinit_ts = now
+        self._reinit_audio_output()
+
+    def _reinit_audio_output(self) -> None:
+        """Recreate the audio chain so libmpv opens a fresh WASAPI session."""
+        if self._is_shutting_down or self._reopen_aid_target is not None or not self._mpv_ready():
+            return
+        try:
+            current_aid = self.mpv.aid
+        except Exception:
+            return
+        restore_to = "auto" if current_aid in (None, False, "no") else current_aid
+        self._reopen_aid_target = restore_to
+        if current_aid not in (None, False, "no"):
+            try:
+                self.mpv.aid = "no"
+            except Exception:
+                self._reopen_aid_target = None
+                return
+        self._audio_restore_timer.start(AUDIO_AID_RESTORE_DELAY_MS)
+
+    def _restore_audio_track(self) -> None:
+        target = self._reopen_aid_target
+        self._reopen_aid_target = None
+        if target is None or self._is_shutting_down or not self._mpv_ready():
+            return
+        try:
+            self.mpv.aid = target
+        except Exception:
+            pass
+
+    def restart_audio_output(self) -> None:
+        """Force a fresh audio session (manual fix when sound is lost after a long pause)."""
+        if self._is_shutting_down or not self._current_path or not self._mpv_ready():
+            return
+        self._audio_check_timer.stop()
+        self._audio_force_next = False
+        self._last_audio_reinit_ts = 0.0
+        self._reinit_audio_output()
 
     def get_position_ms(self) -> int:
         if not self._mpv_ready():
@@ -239,6 +412,9 @@ class MpvVideoWidget(QOpenGLWidget):
         if self._is_shutting_down:
             return
         self._is_shutting_down = True
+        self._audio_check_timer.stop()
+        self._audio_restore_timer.stop()
+        self._reopen_aid_target = None
         if self._render_ctx is not None:
             try:
                 self.makeCurrent()
