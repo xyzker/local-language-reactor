@@ -47,3 +47,26 @@
 cd D:\project\local-language-reactor
 .venv\Scripts\python.exe -m local_language_reactor
 ```
+
+## 固定到任务栏
+
+本程序由 `pythonw.exe -m local_language_reactor` 启动，Windows 默认会把运行中的窗口固定成一个**没有启动参数的 `pythonw.exe`**，点击它只会闪一下 Python 而不会打开播放器。
+
+为此程序首次启动时会在开始菜单注册同名快捷方式 `Local Language Reactor`，并为它和运行进程设置相同的 `AppUserModelID`，Windows 固定到任务栏时就会使用该快捷方式（完整启动参数 + 应用图标）：
+
+1. 启动播放器；
+2. 右键任务栏上的播放器按钮 →「固定到任务栏」；
+3. 若之前固定过失效的 Python 图标，请先右键它 →「从任务栏取消固定」，再重新固定。
+
+也可以：
+
+- 在应用内选择「文件 → 固定到任务栏...」，查看快捷方式位置或修复注册；
+- 在开始菜单搜索 `Local Language Reactor`，右键 →「固定到任务栏」；
+- 手动重建注册（例如项目目录被移动或解释器更换后）：
+
+```powershell
+cd D:\project\local-language-reactor
+.venv\Scripts\python.exe -m local_language_reactor.taskbar --force
+```
+
+程序每次启动都会在后台自检该快捷方式，路径/图标/解释器变化时自动重建。

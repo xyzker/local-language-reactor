@@ -356,7 +356,7 @@ def test_mpv_engine_load_video_start_ms(tmp_path):
     widget.cleanup()
 
 
-def test_fullscreen_control_bar_auto_hide_and_bottom_reveal(tmp_path, monkeypatch):
+def test_fullscreen_control_bar_auto_hide_and_mouse_move_reveal(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     app = _ensure_qt_app()
 
@@ -405,16 +405,8 @@ def test_fullscreen_control_bar_auto_hide_and_bottom_reveal(tmp_path, monkeypatc
         assert win._ctrl_bar.isVisible() is False
         assert win._video_widget.size() == fs_video_size
         assert win._overlay.geometry() == fs_overlay_geom
-        win._handle_fullscreen_mouse_move(bottom_global)
-        assert win._ctrl_bar.isVisible() is False
 
-        # Hovering near bottom over subtitle overlay for word lookup must NOT trigger control bar
-        near_bottom_sub_pt = central.mapToGlobal(QPoint(central.width() // 2, central.height() - 28))
-        win._handle_fullscreen_mouse_move(near_bottom_sub_pt)
-        QApplication.processEvents()
-        assert win._ctrl_bar.isVisible() is False
-
-        # Moving mouse in middle of video via real eventFilter keeps control bar hidden
+        # Any mouse movement inside the window reveals the slim seek bar, even in the middle of the video
         center_stage = QPoint(win._video_widget.width() // 2, win._video_widget.height() // 2)
         center_global = win._video_widget.mapToGlobal(center_stage)
         move_mid = QMouseEvent(
@@ -427,27 +419,22 @@ def test_fullscreen_control_bar_auto_hide_and_bottom_reveal(tmp_path, monkeypatc
         )
         QApplication.sendEvent(win._video_widget, move_mid)
         QApplication.processEvents()
-        assert win._ctrl_bar.isVisible() is False
-
-        # Moving mouse down into bottom 14px edge reveals slim seek bar WITHOUT resizing video or moving subtitle
-        bottom_local_central = QPoint(central.width() // 2, central.height() - 6)
-        bottom_global2 = central.mapToGlobal(bottom_local_central)
-        bottom_stage = win._video_widget.mapFromGlobal(bottom_global2)
-        move_bottom = QMouseEvent(
-            QEvent.Type.MouseMove,
-            QPointF(bottom_stage),
-            QPointF(bottom_global2),
-            Qt.MouseButton.NoButton,
-            Qt.MouseButton.NoButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        QApplication.sendEvent(win._video_widget, move_bottom)
-        QApplication.processEvents()
         assert win._ctrl_bar.isVisible() is True
         assert win._btn_row_widget.isVisible() is False
         assert win._video_widget.size() == fs_video_size
         assert win._overlay.geometry() == fs_overlay_geom
         assert win._fs_ctrl_hide_timer.isActive() is True
+
+        # Idle timeout hides it again, and a further move over the subtitle overlay reveals it once more
+        win._on_fs_ctrl_hide_timeout()
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is False
+        near_bottom_sub_pt = central.mapToGlobal(QPoint(central.width() // 2, central.height() - 28))
+        win._handle_fullscreen_mouse_move(near_bottom_sub_pt)
+        QApplication.processEvents()
+        assert win._ctrl_bar.isVisible() is True
+        assert win._video_widget.size() == fs_video_size
+        assert win._overlay.geometry() == fs_overlay_geom
 
         # Slider drag prevents hiding on timeout
         win._slider_dragging = True

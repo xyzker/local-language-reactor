@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from local_language_reactor import taskbar
 from local_language_reactor.audio.speaker import PronunciationPlayer
 from local_language_reactor.config import (
     APP_NAME,
@@ -74,7 +75,6 @@ VIDEO_EXTENSIONS = {
 
 FULLSCREEN_CTRL_HIDE_DELAY_MS = 3000
 FULLSCREEN_CURSOR_HIDE_DELAY_MS = 3000
-FULLSCREEN_BOTTOM_TRIGGER_PX = 14
 PLAYBACK_SAVE_INTERVAL_SEC = 5.0
 
 
@@ -501,6 +501,11 @@ class MainWindow(QMainWindow):
         act_load_sub.triggered.connect(self._browse_open_subtitle)
         file_menu.addAction(act_load_sub)
         file_menu.addSeparator()
+        act_pin = QAction("固定到任务栏...", self)
+        act_pin.setToolTip("注册带完整启动参数的任务栏快捷方式，避免固定成无参数的 pythonw.exe")
+        act_pin.triggered.connect(self._pin_to_taskbar)
+        file_menu.addAction(act_pin)
+        file_menu.addSeparator()
         act_exit = QAction("退出", self)
         act_exit.triggered.connect(self.close)
         file_menu.addAction(act_exit)
@@ -541,6 +546,50 @@ class MainWindow(QMainWindow):
             act = self._recent_menu.addAction(Path(path).name)
             act.setToolTip(path)
             act.triggered.connect(lambda _chk=False, p=path: self.open_video_file(p))
+
+    def _pin_to_taskbar(self) -> None:
+        """Make the taskbar pin use our Start Menu shortcut instead of bare pythonw.exe."""
+        if sys.platform != "win32":
+            QMessageBox.information(self, "固定到任务栏", "该功能仅支持 Windows。")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            state = taskbar.ensure_taskbar_shortcut(force=True)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if state in (taskbar.STATE_OK, taskbar.STATE_CREATED):
+            lnk = taskbar.shortcut_path()
+            spec = taskbar.launch_spec()
+            box = QMessageBox(self)
+            box.setWindowTitle("固定到任务栏")
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setText("已注册本应用的任务栏快捷方式。")
+            box.setInformativeText(
+                "接下来：右键任务栏上正在运行的「Local Language Reactor」按钮 →「固定到任务栏」。\n"
+                "Windows 会固定本应用（完整启动参数与图标），而不是无参数的 pythonw.exe。\n\n"
+                "如果任务栏上还留着之前固定失败的 Python 图标，请先右键它 →「从任务栏取消固定」。\n"
+                "若仍固定成 Python：请在开始菜单搜索「Local Language Reactor」，右键 →「固定到任务栏」。"
+            )
+            box.setDetailedText(f"快捷方式：{lnk}\n启动命令：{spec.target} {spec.arguments}")
+            box.setMinimumWidth(520)
+            reveal_btn = box.addButton("打开快捷方式位置", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            if box.clickedButton() is reveal_btn:
+                taskbar.reveal_shortcut(lnk)
+            return
+
+        if state == taskbar.STATE_UNAVAILABLE:
+            reason = "找不到安装脚本或当前解释器路径，无法注册快捷方式。"
+        else:
+            reason = "创建快捷方式失败（可能被安全策略拦截）。"
+        QMessageBox.warning(
+            self,
+            "固定到任务栏",
+            f"{reason}\n\n可在项目目录手动执行：\n"
+            ".venv\\Scripts\\python.exe -m local_language_reactor.taskbar --force",
+        )
 
     def _connect_signals(self) -> None:
         # Video engine
@@ -1596,24 +1645,17 @@ class MainWindow(QMainWindow):
             self._apply_windows_non_exclusive_fullscreen()
             self._position_fullscreen_ctrl_bar()
 
-    def _is_cursor_over_overlay(self, global_pos: QPoint) -> bool:
-        if not self._overlay.isVisible():
-            return False
-        local_overlay = self._overlay.mapFromGlobal(global_pos)
-        return self._overlay.rect().contains(local_overlay)
-
-    def _is_cursor_in_bottom_zone(self, global_pos: QPoint) -> bool:
-        central = self.centralWidget()
-        if central is None or central.height() <= 0:
-            return False
-        local_pos = central.mapFromGlobal(global_pos)
-        if not central.rect().contains(local_pos):
-            return False
-        if self._ctrl_bar.isVisible() and self._ctrl_bar.geometry().contains(local_pos):
-            return True
-        if self._is_cursor_over_overlay(global_pos):
-            return False
-        return local_pos.y() >= central.height() - FULLSCREEN_BOTTOM_TRIGGER_PX
+    def _show_fullscreen_ctrl_bar(self) -> None:
+        """Reveal the floating playback progress bar in fullscreen and restart its auto-hide timer."""
+        if not self._is_fullscreen or self._is_closing:
+            return
+        if not self._ctrl_bar.isVisible():
+            self._position_fullscreen_ctrl_bar()
+            self._ctrl_bar.show()
+        self._position_fullscreen_ctrl_bar()
+        if self._tooltip_visible:
+            self._tooltip.raise_()
+        self._reset_fs_ctrl_hide_timer()
 
     def _is_cursor_inside_window(self, global_pos: QPoint) -> bool:
         if not self.isVisible():
@@ -1675,14 +1717,8 @@ class MainWindow(QMainWindow):
             return
         self._last_fs_mouse_global_pos = global_pos
         self._wake_fullscreen_cursor()
-        if self._is_cursor_in_bottom_zone(global_pos):
-            if not self._ctrl_bar.isVisible():
-                self._position_fullscreen_ctrl_bar()
-                self._ctrl_bar.show()
-                self._position_fullscreen_ctrl_bar()
-            self._reset_fs_ctrl_hide_timer()
-        else:
-            self._schedule_fs_ctrl_hide_if_idle()
+        # Any mouse movement in fullscreen reveals the playback progress bar; it auto-hides after idling.
+        self._show_fullscreen_ctrl_bar()
 
     def _on_fs_ctrl_hide_timeout(self) -> None:
         if not self._is_fullscreen:
@@ -1795,12 +1831,7 @@ class MainWindow(QMainWindow):
             ):
                 if isinstance(obj, QWidget) and obj.window() is self:
                     self._wake_fullscreen_cursor()
-                    if (
-                        event.type() == QEvent.Type.MouseButtonPress
-                        and self._ctrl_bar.isVisible()
-                        and (obj is self._ctrl_bar or self._ctrl_bar.isAncestorOf(obj))
-                    ):
-                        self._reset_fs_ctrl_hide_timer()
+                    self._show_fullscreen_ctrl_bar()
             elif event.type() == QEvent.Type.MouseButtonRelease:
                 if isinstance(obj, QWidget) and obj.window() is self:
                     self._reset_fs_cursor_hide_timer()
