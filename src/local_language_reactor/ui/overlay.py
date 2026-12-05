@@ -143,9 +143,12 @@ class WordTokenLabel(QLabel):
     def _apply_style(self) -> None:
         bg = "rgba(56, 189, 248, 0.34)" if self._active else "transparent"
         color = "#7dd3fc" if self._active else "#ffffff"
-        underline = "border-bottom: 2px solid rgba(250, 204, 21, 0.85);" if self._saved else "border-bottom: none;"
+        # Always reserve the underline border space (transparent when unsaved) so toggling a
+        # saved word never changes this token's size hint and the subtitle card stays put.
+        underline = "2px solid rgba(250, 204, 21, 0.85)" if self._saved else "2px solid transparent"
         self.setStyleSheet(
-            f"QLabel {{ background-color: {bg}; color: {color}; border-radius: 4px; padding: 0px 1px; margin: 0px; {underline} }}"
+            "QLabel { background-color: %s; color: %s; border-radius: 4px; padding: 0px 1px; margin: 0px;"
+            " border-bottom: %s; }" % (bg, color, underline)
         )
 
     def enterEvent(self, event: QEvent) -> None:
@@ -404,7 +407,7 @@ class SubtitleOverlay(QFrame):
                 pass
             self._active_word_widget = None
 
-    def set_subtitle(self, en_text: str, cn_text: str = "") -> None:
+    def set_subtitle(self, en_text: str, cn_text: str = "", pending: bool = True) -> None:
         if not en_text:
             self._current_en_text = None
             self.hide()
@@ -417,7 +420,7 @@ class SubtitleOverlay(QFrame):
         if self._show_cn and cn_text:
             self._cn_lbl.setText(cn_text)
             self._cn_lbl.show()
-        elif self._show_cn:
+        elif self._show_cn and pending:
             self._cn_lbl.setText("翻译中...")
             self._cn_lbl.show()
         else:
@@ -558,7 +561,6 @@ class SubtitleOverlay(QFrame):
 
         single_w = self._flow.single_line_width()
         cn_w = self._cn_lbl.sizeHint().width() if self._cn_lbl.isVisible() else 0
-        toolbar_w = self._toolbar.sizeHint().width() if self._toolbar.isVisible() else 0
 
         desired_inner_w = min(max_inner_w, max(120, single_w, cn_w))
         en_h = max(20, self._flow.heightForWidth(desired_inner_w))
@@ -570,27 +572,43 @@ class SubtitleOverlay(QFrame):
 
         self._box.setMaximumWidth(max_w)
         self._box.adjustSize()
-        self.adjustSize()
 
-        w = max(self._box.sizeHint().width(), toolbar_w if self._toolbar.isVisible() else 0)
-        w = min(max_w, max(w, desired_inner_w + box_pad_h))
-        h = self.sizeHint().height()
+        # Anchor the CARD itself (never the outer overlay frame). The hover toolbar lives in the
+        # extra strip above the card and must not affect where the card is placed, otherwise the
+        # subtitle visibly drops/rises every time the mouse enters or leaves the overlay.
+        box_w = min(max_w, max(self._box.sizeHint().width(), desired_inner_w + box_pad_h))
+        box_h = self._box.sizeHint().height()
+
+        toolbar_visible = self._toolbar.isVisible()
+        toolbar_w = self._toolbar.sizeHint().width() if toolbar_visible else 0
+        toolbar_h = self._toolbar.sizeHint().height() + self.layout().spacing() if toolbar_visible else 0
+
+        w = min(max_w, max(box_w, toolbar_w))
+        h = box_h + toolbar_h
         self.resize(w, h)
 
         margin = 14
         min_x = margin
-        max_x = max(min_x, parent.width() - w - margin)
+        max_x = max(min_x, parent.width() - box_w - margin)
         min_y = margin
-        max_y = max(min_y, parent.height() - h - margin)
+        max_y = max(min_y, parent.height() - box_h - margin)
 
         if self._custom_pos is not None:
             tx = round(min_x + self._custom_pos[0] * (max_x - min_x))
             ty = round(min_y + self._custom_pos[1] * (max_y - min_y))
-            self.move(max(min_x, min(max_x, tx)), max(min_y, min(max_y, ty)))
+            tx = max(min_x, min(max_x, tx))
+            ty = max(min_y, min(max_y, ty))
         else:
-            tx = (parent.width() - w) // 2
-            ty = max(min_y, parent.height() - h - self._controls_visible_offset)
-            self.move(max(min_x, min(max_x, tx)), ty)
+            tx = max(min_x, min(max_x, (parent.width() - box_w) // 2))
+            ty = max(min_y, parent.height() - box_h - self._controls_visible_offset)
+
+        # The box is centered horizontally and sits directly below the toolbar strip, so offset
+        # the overlay accordingly to keep the card's on-screen position fixed across hover states.
+        x = tx - (w - box_w) // 2
+        y = ty - toolbar_h
+        x = max(margin, min(max(margin, parent.width() - w - margin), x))
+        y = max(margin, min(max(margin, parent.height() - h - margin), y))
+        self.move(x, y)
 
     def _move_clamped(self, target: QPoint) -> None:
         parent = self.parentWidget()
@@ -605,13 +623,21 @@ class SubtitleOverlay(QFrame):
         parent = self.parentWidget()
         if parent is None:
             return
+        # Use the card rect (not the overlay frame, which also holds the hover toolbar) so the
+        # stored ratios round-trip through reposition() without the card creeping on hover.
+        box_x = self.x() + self._box.x()
+        box_y = self.y() + self._box.y()
+        box_w = self._box.width()
+        box_h = self._box.height()
         margin = 14
-        min_x, max_x = margin, max(margin, parent.width() - self.width() - margin)
-        min_y, max_y = margin, max(margin, parent.height() - self.height() - margin)
+        min_x, max_x = margin, max(margin, parent.width() - box_w - margin)
+        min_y, max_y = margin, max(margin, parent.height() - box_h - margin)
         avail_w = max_x - min_x
         avail_h = max_y - min_y
-        xr = (self.x() - min_x) / avail_w if avail_w > 0 else 0.5
-        yr = (self.y() - min_y) / avail_h if avail_h > 0 else 1.0
+        clamped_x = max(min_x, min(max_x, box_x))
+        clamped_y = max(min_y, min(max_y, box_y))
+        xr = (clamped_x - min_x) / avail_w if avail_w > 0 else 0.5
+        yr = (clamped_y - min_y) / avail_h if avail_h > 0 else 1.0
         pos = [round(min(1.0, max(0.0, xr)), 4), round(min(1.0, max(0.0, yr)), 4)]
         self._custom_pos = pos
         self._btn_reset.show()

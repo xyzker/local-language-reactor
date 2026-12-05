@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -18,6 +19,16 @@ from local_language_reactor.dictionary.mini_dict import load_mini_dict
 CACHE_VERSION = 2
 MAX_EXAMPLES = 4
 FETCH_TIMEOUT = 3.5
+
+# 整句翻译（「中文译文」）的限流与失败退避参数。
+LINE_CACHE_LIMIT = 800
+LINE_FAIL_TTL = 90.0  # 某句取不到译文后，这段时间内不再重试
+GOOGLE_COOLDOWN = 90.0  # Google 返回 429/403 后的冷却时间
+MYMEMORY_COOLDOWN = 900.0  # MyMemory 返回 429 或配额用尽后的冷却时间
+MYMEMORY_QUOTA_RE = re.compile(
+    r"my\s*memory\s+warning|used all available free translations|quota", re.IGNORECASE
+)
+CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
 POS_TAG_SOURCE = (
     r"(?:n|v|vt|vi|adj|adv|prep|conj|pron|art|num|int|interj|aux|modal|abbr|contr|det|part|pl|prefix|suffix|link-v|comb)"
@@ -241,6 +252,14 @@ def _sanitize_highlight_html(raw: str) -> str:
     return re.sub(r"\s+", " ", "".join(out)).strip()
 
 
+def _sanitize_translation(raw: Any) -> str:
+    """Normalize a translated line and reject anything that is not real Chinese output."""
+    text = str(raw or "").strip()
+    if not text or MYMEMORY_QUOTA_RE.search(text) or not CJK_RE.search(text):
+        return ""
+    return re.sub(r"\s+", " ", text)
+
+
 class DictionaryService:
     """Thread-safe English-Chinese dictionary & translation service with local persistence."""
 
@@ -249,7 +268,11 @@ class DictionaryService:
         self._mem_cache: dict[str, dict[str, Any]] = {}
         self._persisted_cache: dict[str, Any] = store.load_dict_cache()
         self._line_cache: dict[str, str] = {}
+        self._line_fail_until: dict[str, float] = {}
+        self._line_inflight: set[str] = set()
+        self._line_lock = threading.Lock()
         self._google_cooldown_until: float = 0.0
+        self._mymemory_cooldown_until: float = 0.0
         self._mini_dict = load_mini_dict()
         self._client = httpx.Client(
             timeout=FETCH_TIMEOUT,
@@ -272,14 +295,19 @@ class DictionaryService:
 
     def _fetch_json(self, url: str) -> Any:
         is_google = "translate.googleapis.com" in url
+        is_mymemory = "mymemory.translated.net" in url
         if is_google and time.monotonic() < self._google_cooldown_until:
+            return None
+        if is_mymemory and time.monotonic() < self._mymemory_cooldown_until:
             return None
         try:
             resp = self._client.get(url)
             if resp.status_code == 200:
                 return resp.json()
             if is_google and resp.status_code in (429, 403):
-                self._google_cooldown_until = time.monotonic() + 90.0
+                self._google_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN
+            elif is_mymemory and resp.status_code in (429, 403, 503):
+                self._mymemory_cooldown_until = time.monotonic() + MYMEMORY_COOLDOWN
         except Exception:
             return None
         return None
@@ -455,10 +483,17 @@ class DictionaryService:
 
     def _fetch_mymemory(self, text: str) -> str:
         data = self._fetch_json(f"https://api.mymemory.translated.net/get?q={quote(text)}&langpair=en|zh-CN")
-        translated = data.get("responseData", {}).get("translatedText", "") if isinstance(data, dict) else ""
+        if not isinstance(data, dict):
+            return ""
+        payload = data.get("responseData")
+        translated = payload.get("translatedText", "") if isinstance(payload, dict) else ""
         if not isinstance(translated, str):
             return ""
         translated = translated.strip()
+        if MYMEMORY_QUOTA_RE.search(translated):
+            # 配额用尽时仍然返回 200，但正文是一条英文警告，绝不能当成译文显示。
+            self._mymemory_cooldown_until = time.monotonic() + MYMEMORY_COOLDOWN
+            return ""
         return "" if translated.lower() == text.lower() else translated
 
     def lookup_word(self, raw_word: str, accent: str = "us") -> WordEntry | None:
@@ -599,16 +634,48 @@ class DictionaryService:
         clean = str(text or "").strip()
         if not clean:
             return ""
-        if clean in self._line_cache:
-            return self._line_cache[clean]
 
-        google_res = self._fetch_google_dict(clean, is_single_word=False)
-        translated = google_res["translation"] if google_res else ""
-        if not translated:
-            translated = self._fetch_mymemory(clean)
-        if translated:
-            if len(self._line_cache) > 800:
-                first_key = next(iter(self._line_cache))
-                self._line_cache.pop(first_key, None)
-            self._line_cache[clean] = translated
-        return translated
+        cached = self._line_cache.get(clean)
+        if cached:
+            return cached
+        now = time.monotonic()
+        if now < self._line_fail_until.get(clean, 0.0):
+            return ""
+        if now < self._google_cooldown_until and now < self._mymemory_cooldown_until:
+            # 两个翻译源都在冷却期：本次不发请求，也不记失败，冷却结束后自然重试。
+            return ""
+
+        # 字幕每帧都会调用一次翻译；同一句必须有闸门，否则请求失败后会在每一帧
+        # 重新发起一个线程，几秒内就被 Google/MyMemory 限流，之后整段视频再无译文。
+        with self._line_lock:
+            if clean in self._line_inflight:
+                return ""
+            self._line_inflight.add(clean)
+        try:
+            google_res = self._fetch_google_dict(clean, is_single_word=False)
+            translated = _sanitize_translation(google_res["translation"]) if google_res else ""
+            if not translated:
+                translated = _sanitize_translation(self._fetch_mymemory(clean))
+            if translated:
+                if len(self._line_cache) >= LINE_CACHE_LIMIT:
+                    first_key = next(iter(self._line_cache))
+                    self._line_cache.pop(first_key, None)
+                self._line_cache[clean] = translated
+                self._line_fail_until.pop(clean, None)
+            else:
+                self._line_fail_until[clean] = time.monotonic() + LINE_FAIL_TTL
+                self._prune_line_failures()
+            return translated
+        finally:
+            with self._line_lock:
+                self._line_inflight.discard(clean)
+
+    def _prune_line_failures(self) -> None:
+        if len(self._line_fail_until) <= 512:
+            return
+        now = time.monotonic()
+        expired = [key for key, until in list(self._line_fail_until.items()) if until <= now]
+        for key in expired:
+            self._line_fail_until.pop(key, None)
+        while len(self._line_fail_until) > 512:
+            self._line_fail_until.pop(next(iter(self._line_fail_until)), None)

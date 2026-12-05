@@ -79,6 +79,9 @@ FULLSCREEN_TOP_BAR_HEIGHT = 40
 FULLSCREEN_TOP_REVEAL_MARGIN = 96
 FULLSCREEN_TOP_LEAVE_HIDE_DELAY_MS = 350
 PLAYBACK_SAVE_INTERVAL_SEC = 5.0
+# 「中文译文」取译文的节奏控制：同一句最短重试间隔 + 最大并行请求数。
+LINE_TX_MIN_INTERVAL_SEC = 4.0
+LINE_TX_MAX_INFLIGHT = 3
 
 
 class SeekSlider(QSlider):
@@ -296,6 +299,7 @@ class MainWindow(QMainWindow):
         self._mpv_sub_fallback = ""
         self._line_translations: dict[str, str] = {}
         self._pending_line_tx: set[str] = set()
+        self._line_tx_attempt: dict[str, float] = {}
 
         # Tooltip & auto-pause state
         self._tooltip_visible = False
@@ -785,6 +789,8 @@ class MainWindow(QMainWindow):
         self._active_cue_idx = -1
         self._mpv_sub_fallback = ""
         self._line_translations.clear()
+        self._line_tx_attempt.clear()
+        self._pending_line_tx.clear()
 
         self._pending_resume_pos_ms = resume_pos_ms
         self._pending_restore_track_id = ""
@@ -1225,20 +1231,28 @@ class MainWindow(QMainWindow):
                             nxt = self._cues[idx + k]
                             if not nxt.secondary_text and nxt.text not in self._line_translations:
                                 self._request_line_translation(nxt.text)
-                self._overlay.set_subtitle(cue.text, cn)
+                self._overlay.set_subtitle(cue.text, cn, pending=cue.text in self._pending_line_tx)
             else:
                 self._overlay.set_subtitle("", "")
         elif self._mpv_sub_fallback:
             cn = self._line_translations.get(self._mpv_sub_fallback, "")
             if self.settings.show_line_translation and not cn:
                 self._request_line_translation(self._mpv_sub_fallback)
-            self._overlay.set_subtitle(self._mpv_sub_fallback, cn)
+            self._overlay.set_subtitle(self._mpv_sub_fallback, cn, pending=self._mpv_sub_fallback in self._pending_line_tx)
         else:
             self._overlay.set_subtitle("", "")
 
     def _request_line_translation(self, en_text: str) -> None:
         if not en_text or en_text in self._line_translations or en_text in self._pending_line_tx:
             return
+        if len(self._pending_line_tx) >= LINE_TX_MAX_INFLIGHT:
+            return
+        now = time.monotonic()
+        if now - self._line_tx_attempt.get(en_text, 0.0) < LINE_TX_MIN_INTERVAL_SEC:
+            return
+        if len(self._line_tx_attempt) > 600:
+            self._line_tx_attempt.clear()
+        self._line_tx_attempt[en_text] = now
         self._pending_line_tx.add(en_text)
 
         def _worker() -> None:

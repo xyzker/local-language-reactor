@@ -1,10 +1,11 @@
 """GUI smoke tests verifying MainWindow, dialogs, overlay, tooltip, vocab, and calibration."""
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
-from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
+from PySide6.QtGui import QEnterEvent, QKeyEvent
+from PySide6.QtWidgets import QApplication, QWidget
 
 from local_language_reactor.ui.main_window import MainWindow
+from local_language_reactor.ui.overlay import SubtitleOverlay
 
 
 def test_main_window_and_dialogs_smoke(tmp_path, monkeypatch):
@@ -250,3 +251,94 @@ def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):
     QTimer.singleShot(50, app.quit)
     app.exec()
     win.close()
+
+
+def test_saving_word_keeps_subtitle_geometry_stable(tmp_path, monkeypatch):
+    """Saving a vocab word must not grow the token height (underline space is always reserved)."""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    app = QApplication.instance() or QApplication([])
+
+    srt = tmp_path / "demo.srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nA little bit of opera goes a long way.\n\n",
+        encoding="utf-8",
+    )
+
+    win = MainWindow()
+    win.resize(1280, 720)
+    win.show()
+    QApplication.processEvents()
+    win.load_external_subtitle(srt)
+    win._on_video_position(1500)
+    QApplication.processEvents()
+
+    overlay = win._overlay
+    assert overlay.isVisible()
+    token = next(w for w in overlay._word_widgets if w.word == "opera")
+    stage = overlay.parentWidget()
+
+    def card_rect() -> QRect:
+        return QRect(overlay._box.mapTo(stage, QPoint(0, 0)), overlay._box.size())
+
+    before_rect = card_rect()
+    before_hint = token.sizeHint()
+
+    win._toggle_save_word("opera")
+    QApplication.processEvents()
+    assert "opera" in win.saved_words
+    assert token.sizeHint() == before_hint
+    assert card_rect() == before_rect
+
+    overlay.reposition()
+    QApplication.processEvents()
+    assert card_rect() == before_rect
+
+    win._toggle_save_word("opera")
+    QApplication.processEvents()
+    assert "opera" not in win.saved_words
+    assert token.sizeHint() == before_hint
+    assert card_rect() == before_rect
+
+    QTimer.singleShot(50, app.quit)
+    app.exec()
+    win.close()
+
+
+def test_hover_toolbar_never_moves_subtitle_card():
+    """Entering/leaving the overlay shows the mini toolbar without shifting the subtitle card."""
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    app = QApplication.instance() or QApplication([])
+
+    parent = QWidget()
+    parent.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    parent.resize(1280, 720)
+    parent.show()
+
+    overlay = SubtitleOverlay(parent)
+    overlay.apply_settings("Segoe UI", 26, True, True, True, [0.5, 0.9])
+    overlay.set_subtitle("I think this is a really interesting question about language learning.", "翻译")
+    QApplication.processEvents()
+
+    overlay._toolbar.hide()
+    overlay.reposition()
+    QApplication.processEvents()
+    idle_rect = QRect(overlay._box.mapTo(parent, QPoint(0, 0)), overlay._box.size())
+    idle_height = overlay.height()
+
+    overlay.enterEvent(QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5)))
+    QApplication.processEvents()
+    overlay.reposition()
+    QApplication.processEvents()
+    assert QRect(overlay._box.mapTo(parent, QPoint(0, 0)), overlay._box.size()) == idle_rect
+    assert overlay.height() > idle_height  # toolbar strip grows upwards, card stays put
+
+    overlay.leaveEvent(QEvent(QEvent.Type.Leave))
+    QApplication.processEvents()
+    overlay.reposition()
+    QApplication.processEvents()
+    assert QRect(overlay._box.mapTo(parent, QPoint(0, 0)), overlay._box.size()) == idle_rect
+    assert overlay.height() == idle_height
+
+    overlay.deleteLater()
+    parent.close()
