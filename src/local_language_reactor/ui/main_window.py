@@ -75,6 +75,9 @@ VIDEO_EXTENSIONS = {
 
 FULLSCREEN_CTRL_HIDE_DELAY_MS = 3000
 FULLSCREEN_CURSOR_HIDE_DELAY_MS = 3000
+FULLSCREEN_TOP_BAR_HEIGHT = 40
+FULLSCREEN_TOP_REVEAL_MARGIN = 96
+FULLSCREEN_TOP_LEAVE_HIDE_DELAY_MS = 350
 PLAYBACK_SAVE_INTERVAL_SEC = 5.0
 
 
@@ -335,6 +338,10 @@ class MainWindow(QMainWindow):
         self._fs_cursor_hide_timer.setSingleShot(True)
         self._fs_cursor_hide_timer.timeout.connect(self._on_fs_cursor_hide_timeout)
 
+        self._fs_top_hide_timer = QTimer(self)
+        self._fs_top_hide_timer.setSingleShot(True)
+        self._fs_top_hide_timer.timeout.connect(self._on_fs_top_hide_timeout)
+
         self._build_ui()
         self._build_menu()
         self._connect_signals()
@@ -482,7 +489,68 @@ class MainWindow(QMainWindow):
         # Floating dictionary tooltip mounted on MainWindow so it never clips between stage and sidebar
         self._tooltip = DictionaryTooltip(self)
         self.setMouseTracking(True)
+        self._build_fullscreen_top_bar()
         enable_mouse_tracking(central)
+
+    def _build_fullscreen_top_bar(self) -> None:
+        """Floating title-bar style strip shown at the top edge while in fullscreen."""
+        central = self.centralWidget()
+        if central is None:
+            return
+        bar = QFrame(central)
+        bar.setObjectName("fsTopBar")
+        bar.setFixedHeight(FULLSCREEN_TOP_BAR_HEIGHT)
+        self._fs_top_bar = bar
+        bar.setStyleSheet(
+            "QFrame#fsTopBar { background-color: rgba(16, 21, 34, 0.9); "
+            "border-bottom: 1px solid rgba(148, 163, 184, 0.24); }"
+            "QLabel#fsTopTitle { color: #e2e8f0; font-size: 13px; font-weight: 600; background: transparent; }"
+            "QPushButton#fsTopWinBtn { background: transparent; border: none; border-radius: 0; "
+            "color: #e2e8f0; font-size: 13px; padding: 0; }"
+            "QPushButton#fsTopWinBtn:hover { background-color: rgba(148, 163, 184, 0.24); color: #ffffff; }"
+            "QPushButton#fsTopWinBtn:pressed { background-color: rgba(148, 163, 184, 0.36); }"
+            "QPushButton#fsTopCloseBtn { background: transparent; border: none; border-radius: 0; "
+            "color: #e2e8f0; font-size: 15px; padding: 0; }"
+            "QPushButton#fsTopCloseBtn:hover { background-color: #d13438; color: #ffffff; }"
+            "QPushButton#fsTopCloseBtn:pressed { background-color: #a4262c; color: #ffffff; }"
+        )
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(14, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._fs_top_title = QLabel(APP_NAME, bar)
+        self._fs_top_title.setObjectName("fsTopTitle")
+        self._fs_top_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._fs_top_title, 1)
+
+        self._fs_top_minimize = self._make_fs_top_button("—", "最小化")
+        self._fs_top_minimize.clicked.connect(self._minimize_from_fullscreen)
+        lay.addWidget(self._fs_top_minimize)
+
+        self._fs_top_restore = self._make_fs_top_button("⧉", "退出全屏 (Esc)")
+        self._fs_top_restore.clicked.connect(self.toggle_fullscreen)
+        lay.addWidget(self._fs_top_restore)
+
+        self._fs_top_close = self._make_fs_top_button("✕", "关闭应用 (Alt+F4)", is_close=True)
+        self._fs_top_close.clicked.connect(self.close)
+        lay.addWidget(self._fs_top_close)
+
+        bar.hide()
+
+    def _make_fs_top_button(self, text: str, tooltip: str, is_close: bool = False) -> QPushButton:
+        btn = QPushButton(text, self._fs_top_bar)
+        btn.setObjectName("fsTopCloseBtn" if is_close else "fsTopWinBtn")
+        btn.setFixedSize(48 if is_close else 46, FULLSCREEN_TOP_BAR_HEIGHT)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        return btn
+
+    def _minimize_from_fullscreen(self) -> None:
+        self._fs_top_hide_timer.stop()
+        self._fs_top_bar.hide()
+        self._fs_cursor_hide_timer.stop()
+        self._set_fullscreen_cursor_hidden(False)
+        self.showMinimized()
 
     def _build_menu(self) -> None:
         mb = self.menuBar()
@@ -1577,6 +1645,51 @@ class MainWindow(QMainWindow):
         if self._tooltip_visible:
             self._tooltip.raise_()
 
+    def _position_fullscreen_top_bar(self) -> None:
+        if not self._is_fullscreen:
+            return
+        central = self.centralWidget()
+        if central is None or central.width() <= 0 or central.height() <= 0:
+            return
+        self._fs_top_bar.setGeometry(0, 0, central.width(), FULLSCREEN_TOP_BAR_HEIGHT)
+        self._fs_top_bar.raise_()
+        if self._tooltip_visible:
+            self._tooltip.raise_()
+
+    def _show_fullscreen_top_bar(self) -> None:
+        """Reveal the floating fullscreen title bar and restart its auto-hide timer."""
+        if not self._is_fullscreen or self._is_closing:
+            return
+        if not self._fs_top_bar.isVisible():
+            self._fs_top_bar.show()
+        self._position_fullscreen_top_bar()
+        title = self.windowTitle()
+        buttons_w = self._fs_top_minimize.width() + self._fs_top_restore.width() + self._fs_top_close.width()
+        avail_w = max(0, self._fs_top_bar.width() - buttons_w - 28)
+        self._fs_top_title.setText(self._fs_top_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, avail_w))
+        self._fs_top_title.setToolTip(title)
+        self._fs_top_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
+
+    def _cursor_is_near_top_edge(self, global_pos: QPoint) -> bool:
+        if not self.isVisible():
+            return False
+        local = self.mapFromGlobal(global_pos)
+        return self.rect().contains(local) and local.y() <= FULLSCREEN_TOP_REVEAL_MARGIN
+
+    def _cursor_is_over_fullscreen_top_bar(self) -> bool:
+        if not self._fs_top_bar.isVisible():
+            return False
+        return self._fs_top_bar.rect().contains(self._fs_top_bar.mapFromGlobal(QCursor.pos()))
+
+    def _on_fs_top_hide_timeout(self) -> None:
+        if not self._is_fullscreen or self._is_closing:
+            return
+        # Keep the bar up while the pointer rests on it so the close button stays clickable.
+        if self._cursor_is_over_fullscreen_top_bar():
+            self._fs_top_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
+            return
+        self._fs_top_bar.hide()
+
     def _apply_windows_non_exclusive_fullscreen(self) -> None:
         """Prevent Windows DWM/OpenGL exclusive fullscreen flip black flashes on tooltip/overlay updates."""
         if sys.platform != "win32" or not self._is_fullscreen:
@@ -1644,6 +1757,7 @@ class MainWindow(QMainWindow):
         if self._is_fullscreen:
             self._apply_windows_non_exclusive_fullscreen()
             self._position_fullscreen_ctrl_bar()
+            self._position_fullscreen_top_bar()
 
     def _show_fullscreen_ctrl_bar(self) -> None:
         """Reveal the floating playback progress bar in fullscreen and restart its auto-hide timer."""
@@ -1693,6 +1807,7 @@ class MainWindow(QMainWindow):
             self._slider_dragging
             or self._speed_combo.view().isVisible()
             or self._overlay.is_dragging()
+            or self._cursor_is_over_fullscreen_top_bar()
             or QApplication.activePopupWidget() is not None
             or QApplication.activeModalWidget() is not None
         )
@@ -1719,6 +1834,11 @@ class MainWindow(QMainWindow):
         self._wake_fullscreen_cursor()
         # Any mouse movement in fullscreen reveals the playback progress bar; it auto-hides after idling.
         self._show_fullscreen_ctrl_bar()
+        # The floating title bar (with the close button) only drops in near the top edge.
+        if self._cursor_is_near_top_edge(global_pos):
+            self._show_fullscreen_top_bar()
+        elif self._fs_top_bar.isVisible():
+            self._fs_top_hide_timer.start(FULLSCREEN_TOP_LEAVE_HIDE_DELAY_MS)
 
     def _on_fs_ctrl_hide_timeout(self) -> None:
         if not self._is_fullscreen:
@@ -1750,6 +1870,8 @@ class MainWindow(QMainWindow):
             self._fs_sidebar_visible = False
             self._last_fs_mouse_global_pos = QCursor.pos()
             self._set_fullscreen_cursor_hidden(False)
+            self._fs_top_hide_timer.stop()
+            self._fs_top_bar.hide()
             self.menuBar().hide()
             self._btn_fs.setText("⛶ 退出全屏")
             self._main_lay.removeWidget(self._ctrl_bar)
@@ -1759,12 +1881,15 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
             self._apply_windows_non_exclusive_fullscreen()
             self._position_fullscreen_ctrl_bar()
+            self._position_fullscreen_top_bar()
             self._reset_fs_ctrl_hide_timer()
             self._reset_fs_cursor_hide_timer()
         else:
             self._is_fullscreen = False
             self._fs_ctrl_hide_timer.stop()
             self._fs_cursor_hide_timer.stop()
+            self._fs_top_hide_timer.stop()
+            self._fs_top_bar.hide()
             self._set_fullscreen_cursor_hidden(False)
             self._last_fs_mouse_global_pos = None
             self.menuBar().show()
@@ -1847,6 +1972,8 @@ class MainWindow(QMainWindow):
                 if not self._is_cursor_inside_window(QCursor.pos()):
                     self._set_fullscreen_cursor_hidden(False)
                     self._fs_cursor_hide_timer.stop()
+                    self._fs_top_hide_timer.stop()
+                    self._fs_top_bar.hide()
                     self._last_fs_mouse_global_pos = None
 
         if event.type() == QEvent.Type.MouseButtonPress:
@@ -1949,6 +2076,8 @@ class MainWindow(QMainWindow):
         self._hide_tooltip_timer.stop()
         self._fs_ctrl_hide_timer.stop()
         self._fs_cursor_hide_timer.stop()
+        self._fs_top_hide_timer.stop()
+        self._fs_top_bar.hide()
         self._set_fullscreen_cursor_hidden(False)
         app = QApplication.instance()
         if app is not None:

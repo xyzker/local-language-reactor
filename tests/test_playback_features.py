@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from local_language_reactor.config import LocalStore, VideoPlaybackState, normalize_video_key
 from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
-from local_language_reactor.ui.main_window import MainWindow
+from local_language_reactor.ui.main_window import FULLSCREEN_TOP_BAR_HEIGHT, MainWindow
 
 
 def _ensure_qt_app() -> QApplication:
@@ -458,6 +458,100 @@ def test_fullscreen_control_bar_auto_hide_and_mouse_move_reveal(tmp_path, monkey
     finally:
         app.removeEventFilter(blocker)
         win.close()
+
+
+def test_fullscreen_top_bar_close_button_near_top_edge(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _ensure_qt_app()
+    win = MainWindow()
+    try:
+        win.resize(1280, 720)
+        win.show()
+        QApplication.processEvents()
+
+        central = win.centralWidget()
+        assert central is not None
+        outside_pt = QPoint(-500, -500)
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: outside_pt)
+
+        # The floating title bar only exists in fullscreen and starts hidden
+        assert win._fs_top_bar.isVisible() is False
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        assert win._is_fullscreen is True
+        assert win._fs_top_bar.isVisible() is False
+
+        # Moving the mouse near the top edge reveals the bar with its window buttons
+        top_global = central.mapToGlobal(QPoint(central.width() // 2, 20))
+        win._handle_fullscreen_mouse_move(top_global)
+        QApplication.processEvents()
+        assert win._fs_top_bar.isVisible() is True
+        assert win._fs_top_bar.geometry().top() == 0
+        assert win._fs_top_bar.width() == central.width()
+        assert win._fs_top_bar.height() == FULLSCREEN_TOP_BAR_HEIGHT
+        assert win._fs_top_minimize.isVisible() is True
+        assert win._fs_top_minimize.toolTip() == "最小化"
+        assert win._fs_top_restore.isVisible() is True
+        assert "退出全屏" in win._fs_top_restore.toolTip()
+        assert win._fs_top_close.isVisible() is True
+        assert win._fs_top_close.text() == "✕"
+        assert win._fs_top_hide_timer.isActive() is True
+
+        # Minimize hides the bar and minimizes the window, staying in fullscreen mode
+        minimized: list[bool] = []
+        monkeypatch.setattr(win, "showMinimized", lambda: minimized.append(True))
+        win._fs_top_minimize.click()
+        assert minimized == [True]
+        assert win._fs_top_bar.isVisible() is False
+        assert win._is_fullscreen is True
+
+        # Restore button leaves fullscreen and returns to the normal window frame
+        win._show_fullscreen_top_bar()
+        assert win._fs_top_bar.isVisible() is True
+        win._fs_top_restore.click()
+        QApplication.processEvents()
+        assert win._is_fullscreen is False
+        assert win._fs_top_bar.isVisible() is False
+
+        # Hovering the bar keeps it visible so its buttons stay clickable
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        win._handle_fullscreen_mouse_move(top_global)
+        assert win._fs_top_bar.isVisible() is True
+        inside_pt = win._fs_top_bar.mapToGlobal(QPoint(win._fs_top_bar.width() // 2, 20))
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: inside_pt)
+        win._on_fs_top_hide_timeout()
+        assert win._fs_top_bar.isVisible() is True
+        assert win._fs_top_hide_timer.isActive() is True
+
+        # Moving away from the top edge schedules a quick hide; idle timeout hides it
+        monkeypatch.setattr("local_language_reactor.ui.main_window.QCursor.pos", lambda: outside_pt)
+        center_global = central.mapToGlobal(QPoint(central.width() // 2, central.height() // 2))
+        win._handle_fullscreen_mouse_move(center_global)
+        assert win._fs_top_hide_timer.isActive() is True
+        win._on_fs_top_hide_timeout()
+        assert win._fs_top_bar.isVisible() is False
+
+        # Exiting fullscreen hides and disarms the bar
+        win._handle_fullscreen_mouse_move(top_global)
+        assert win._fs_top_bar.isVisible() is True
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        assert win._fs_top_bar.isVisible() is False
+        assert win._fs_top_hide_timer.isActive() is False
+
+        # The close button actually closes the app window
+        win.toggle_fullscreen()
+        QApplication.processEvents()
+        win._handle_fullscreen_mouse_move(top_global)
+        assert win._fs_top_bar.isVisible() is True
+        win._fs_top_close.click()
+        QApplication.processEvents()
+        assert win._is_closing is True
+        assert win.isVisible() is False
+    finally:
+        if not win._is_closing:
+            win.close()
 
 
 def test_fullscreen_windows_non_exclusive_rect_and_restore(tmp_path, monkeypatch):
