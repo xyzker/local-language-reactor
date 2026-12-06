@@ -236,6 +236,76 @@ class SeekSlider(QSlider):
         super().mouseReleaseEvent(event)
 
 
+class BrightnessSlider(QSlider):
+    """Picture-brightness slider; double-clicking the handle restores neutral (0)."""
+
+    def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setTracking(True)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setValue(0)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class BrightnessPopup(QFrame):
+    """Floating picture-brightness panel opened from the compact ☀ toolbar button."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("brightnessPopup")
+        self.setStyleSheet(
+            "QFrame#brightnessPopup { background-color: #101522;"
+            " border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px; }"
+            "QFrame#brightnessPopup QLabel { background: transparent; }"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+        lay.addWidget(QLabel("☀ 亮度"))
+
+        self.slider = BrightnessSlider()
+        self.slider.setRange(-100, 100)
+        self.slider.setFixedWidth(170)
+        lay.addWidget(self.slider)
+
+        self._value_lbl = QLabel("0")
+        self._value_lbl.setFixedWidth(32)
+        self._value_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._value_lbl.setStyleSheet("color: #7dd3fc; font-family: Consolas; font-size: 12px;")
+        lay.addWidget(self._value_lbl)
+
+        btn_reset = QPushButton("复位")
+        btn_reset.setToolTip("恢复原始亮度 (0)")
+        lay.addWidget(btn_reset)
+
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        btn_reset.clicked.connect(lambda _checked=False: self.slider.setValue(0))
+        self.last_hide_ts = 0.0
+        self.adjustSize()
+
+    def hideEvent(self, event) -> None:
+        # Clicking the toolbar ☀ while the popup is open closes it first; remembering when
+        # it hid lets that same click avoid immediately reopening the panel.
+        self.last_hide_ts = time.monotonic()
+        super().hideEvent(event)
+
+    def _on_slider_changed(self, value: int) -> None:
+        self._value_lbl.setText(f"{value:+d}" if value else "0")
+
+    def set_value(self, value: int) -> None:
+        """Sync the panel without re-emitting (used when settings change elsewhere)."""
+        clamped = max(-100, min(100, int(value)))
+        previous = self.slider.blockSignals(True)
+        self.slider.setValue(clamped)
+        self.slider.blockSignals(previous)
+        self._value_lbl.setText(f"{clamped:+d}" if clamped else "0")
+
+
 class VideoStage(QWidget):
     """Container holding MpvVideoWidget and the floating SubtitleOverlay."""
 
@@ -538,12 +608,25 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(self._speed_combo)
 
         btn_row.addSpacing(8)
-        btn_row.addWidget(QLabel("音量"))
+        btn_row.addWidget(QLabel("🔊"))
         self._vol_slider = QSlider(Qt.Orientation.Horizontal)
         self._vol_slider.setRange(0, 130)
-        self._vol_slider.setFixedWidth(90)
+        self._vol_slider.setFixedWidth(70)
         self._vol_slider.setValue(self.settings.volume)
+        self._vol_slider.setToolTip("音量（↑ / ↓ 微调）")
         btn_row.addWidget(self._vol_slider)
+
+        btn_row.addSpacing(4)
+        self._btn_brightness = QPushButton("☀")
+        self._btn_brightness.setFixedWidth(34)
+        self._btn_brightness.setToolTip("画面亮度（Shift+↑ / Shift+↓ 微调）")
+        btn_row.addWidget(self._btn_brightness)
+
+        self._brightness_popup = BrightnessPopup(self)
+        self._brightness_slider = self._brightness_popup.slider
+        self._brightness_popup.set_value(self.settings.brightness)
+        self._btn_brightness.clicked.connect(self._toggle_brightness_popup)
+        self._update_brightness_tooltip()
 
         btn_row.addSpacing(8)
         self._btn_audio = QPushButton("音轨 ▾")
@@ -692,6 +775,11 @@ class MainWindow(QMainWindow):
         act_fix_audio.triggered.connect(lambda _checked=False: self._video_widget.restart_audio_output())
         play_menu.addAction(act_fix_audio)
 
+        act_reset_brightness = QAction("恢复默认画面亮度 (0)", self)
+        act_reset_brightness.setToolTip("将画面亮度重置为 0，等同亮度面板中的「复位」")
+        act_reset_brightness.triggered.connect(lambda _checked=False: self._brightness_slider.setValue(0))
+        play_menu.addAction(act_reset_brightness)
+
         play_menu.addSeparator()
         self._audio_menu = play_menu.addMenu("音轨")
         self._audio_menu.setToolTipsVisible(True)
@@ -781,6 +869,7 @@ class MainWindow(QMainWindow):
         self._btn_next_cue.clicked.connect(lambda: self.jump_cue("d"))
         self._speed_combo.currentIndexChanged.connect(self._on_speed_changed)
         self._vol_slider.valueChanged.connect(self._on_volume_changed)
+        self._brightness_slider.valueChanged.connect(self._on_brightness_changed)
         self._btn_audio.clicked.connect(self._show_audio_menu)
         self._seek_slider.sliderPressed.connect(self._on_seek_pressed)
         self._seek_slider.sliderReleased.connect(self._on_seek_released)
@@ -910,6 +999,7 @@ class MainWindow(QMainWindow):
             self._video_widget.load_video(resolved)
         self._video_widget.set_volume(self.settings.volume)
         self._video_widget.set_speed(self.settings.playback_speed)
+        self._video_widget.set_brightness(self.settings.brightness)
 
         # Load matching local sidecar subtitles immediately and restore previous selection
         self._tracks = discover_local_subtitles(resolved)
@@ -1398,6 +1488,39 @@ class MainWindow(QMainWindow):
         self._video_widget.set_volume(vol)
         self.store.save_settings(self.settings)
 
+    def _on_brightness_changed(self, brightness: int) -> None:
+        self.settings.brightness = max(-100, min(100, int(brightness)))
+        self._video_widget.set_brightness(self.settings.brightness)
+        self._update_brightness_tooltip()
+        self.store.save_settings(self.settings)
+
+    def _update_brightness_tooltip(self) -> None:
+        val = self._brightness_slider.value()
+        tip = f"画面亮度：{val:+d}（0 为原始亮度；Shift+↑ / Shift+↓ 微调）"
+        self._btn_brightness.setToolTip(f"{tip}\n点击打开亮度调节面板")
+        self._brightness_slider.setToolTip(f"{tip}\n双击滑块复位为 0")
+
+    def _toggle_brightness_popup(self) -> None:
+        popup = self._brightness_popup
+        if popup.isVisible():
+            popup.hide()
+            return
+        if time.monotonic() - popup.last_hide_ts < 0.25:
+            return
+        popup.adjustSize()
+        btn_pos = self._btn_brightness.mapToGlobal(QPoint(0, 0))
+        x = btn_pos.x() + self._btn_brightness.width() - popup.width()
+        y = btn_pos.y() - popup.height() - 6
+        screen = self._btn_brightness.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 4, min(x, avail.right() - popup.width() - 4))
+            if y < avail.top() + 4:
+                y = btn_pos.y() + self._btn_brightness.height() + 6
+        popup.move(x, y)
+        popup.show()
+        popup.raise_()
+
     def _seek_to_cue_and_play(self, cue_idx: int) -> None:
         if 0 <= cue_idx < len(self._cues):
             self._pending_resume_pos_ms = 0
@@ -1723,6 +1846,10 @@ class MainWindow(QMainWindow):
         self.dict_service.set_translation_provider(s.translation_provider)
         font_family = get_font_family(s.font_family)
         sidebar_visible = self._effective_sidebar_visible()
+
+        self._brightness_popup.set_value(s.brightness)
+        self._update_brightness_tooltip()
+        self._video_widget.set_brightness(s.brightness)
 
         self._set_toggle_button_state(
             self._btn_lr_toggle,
@@ -2126,6 +2253,7 @@ class MainWindow(QMainWindow):
         self._set_fullscreen_cursor_hidden(True)
 
     def toggle_fullscreen(self) -> None:
+        self._brightness_popup.hide()
         if not self._is_fullscreen:
             self._was_maximized_before_fs = self.isMaximized()
             self._fs_pre_normal_geom = None if self._was_maximized_before_fs else QRect(self.geometry())
@@ -2309,10 +2437,16 @@ class MainWindow(QMainWindow):
                     self._save_current_video_state(force=True)
                     return True
                 elif key == Qt.Key.Key_Up:
-                    self._vol_slider.setValue(min(130, self._vol_slider.value() + 5))
+                    if ke.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        self._brightness_slider.setValue(min(100, self._brightness_slider.value() + 5))
+                    else:
+                        self._vol_slider.setValue(min(130, self._vol_slider.value() + 5))
                     return True
                 elif key == Qt.Key.Key_Down:
-                    self._vol_slider.setValue(max(0, self._vol_slider.value() - 5))
+                    if ke.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                        self._brightness_slider.setValue(max(-100, self._brightness_slider.value() - 5))
+                    else:
+                        self._vol_slider.setValue(max(0, self._vol_slider.value() - 5))
                     return True
                 elif key == Qt.Key.Key_BracketLeft:
                     self._quick_shift_cues(-100)
@@ -2335,6 +2469,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._is_closing = True
+        self._brightness_popup.hide()
         self._startup_video_timer.stop()
         self._hover_intent_timer.stop()
         self._hide_tooltip_timer.stop()

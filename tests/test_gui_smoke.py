@@ -423,3 +423,65 @@ def test_line_translation_prefetches_upcoming_cues_in_one_batch(tmp_path, monkey
         assert win._sidebar._model._line_translations.get("First line.") == "第0句译文"
     finally:
         win.close()
+
+
+def test_brightness_slider_shortcuts_and_persistence(tmp_path, monkeypatch):
+    """亮度滑块、Shift+↑/↓ 快捷键与设置持久化必须协同工作，且不影响音量快捷键。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    app = QApplication.instance() or QApplication([])
+
+    win = MainWindow()
+    try:
+        win.show()
+        win.activateWindow()
+        QApplication.processEvents()
+
+        assert win._brightness_slider.value() == 0
+        assert win.settings.brightness == 0
+
+        # Dragging the slider updates settings and the mpv video equalizer immediately
+        win._brightness_slider.setValue(35)
+        assert win.settings.brightness == 35
+        assert win._video_widget.get_brightness() == 35
+        assert "+35" in win._brightness_slider.toolTip()
+
+        # Shift+↑ / Shift+↓ adjust brightness by 5 and leave volume untouched
+        vol_before = win._vol_slider.value()
+        shift_up = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
+        assert win.eventFilter(win, shift_up) is True
+        assert win._brightness_slider.value() == 40
+        assert win._vol_slider.value() == vol_before
+
+        shift_down = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
+        assert win.eventFilter(win, shift_down) is True
+        assert win._brightness_slider.value() == 35
+        assert win._vol_slider.value() == vol_before
+
+        # Plain ↑ / ↓ still control volume only
+        plain_up = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win, plain_up) is True
+        assert win._vol_slider.value() == min(130, vol_before + 5)
+        assert win._brightness_slider.value() == 35
+
+        # Restore neutral brightness through the Play menu action
+        reset_actions = [a for a in win.menuBar().actions() if a.text() == "播放(&P)"][0].menu().actions()
+        reset = [a for a in reset_actions if a.text().startswith("恢复默认画面亮度")][0]
+        reset.trigger()
+        assert win._brightness_slider.value() == 0
+        assert win.settings.brightness == 0
+        assert win._video_widget.get_brightness() == 0
+
+        win._brightness_slider.setValue(-20)
+        assert win.settings.brightness == -20
+        assert win._video_widget.get_brightness() == -20
+    finally:
+        win.close()
+
+    # A fresh window restores the persisted brightness value
+    win2 = MainWindow()
+    try:
+        assert win2.settings.brightness == -20
+        assert win2._brightness_slider.value() == -20
+    finally:
+        win2.close()

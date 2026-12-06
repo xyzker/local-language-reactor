@@ -92,6 +92,7 @@ class AppSettings:
     subtitle_position: list[float] | None = None  # [x_ratio, y_ratio] in 0..1 or None
     keyboard_shortcuts: bool = True
     volume: int = 85
+    brightness: int = 0  # mpv video equalizer, -100..100 (0 = neutral)
     playback_speed: float = 1.0
     opensubtitles_api_key: str = ""
     assrt_token: str = ""

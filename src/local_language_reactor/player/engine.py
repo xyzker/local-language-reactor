@@ -398,6 +398,23 @@ class MpvVideoWidget(QOpenGLWidget):
         except Exception:
             pass
 
+    def set_brightness(self, brightness: int) -> None:
+        """Adjust the video equalizer brightness (mpv range: -100..100, 0 = neutral)."""
+        if not self._mpv_ready():
+            return
+        try:
+            self.mpv.brightness = max(-100, min(100, int(brightness)))
+        except Exception:
+            pass
+
+    def get_brightness(self) -> int:
+        if not self._mpv_ready():
+            return 0
+        try:
+            return int(round(float(self.mpv.brightness)))
+        except Exception:
+            return 0
+
     def set_audio_track(self, aid: int | str) -> None:
         """Select an audio track by mpv track id ('auto' / 'no' are also accepted)."""
         if not self._mpv_ready():

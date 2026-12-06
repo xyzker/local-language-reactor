@@ -369,6 +369,9 @@ def test_audio_track_selection_ui_and_restore(tmp_path, monkeypatch):
         def set_volume(self, _volume: int) -> None:
             pass
 
+        def set_brightness(self, _brightness: int) -> None:
+            pass
+
         def set_speed(self, _speed: float) -> None:
             pass
 
@@ -537,6 +540,22 @@ def test_mpv_engine_audio_track_switch(tmp_path):
         assert widget.get_audio_track_id() == audio_tracks[0]["id"]
         widget.set_audio_track(audio_tracks[0]["id"])
         assert widget.get_audio_track_id() == audio_tracks[0]["id"]
+    finally:
+        widget.cleanup()
+
+
+def test_mpv_engine_brightness_clamped_to_valid_range():
+    _ensure_qt_app()
+    widget = MpvVideoWidget()
+    try:
+        widget.set_brightness(35)
+        assert widget.get_brightness() == 35
+        widget.set_brightness(500)
+        assert widget.get_brightness() == 100
+        widget.set_brightness(-500)
+        assert widget.get_brightness() == -100
+        widget.set_brightness(0)
+        assert widget.get_brightness() == 0
     finally:
         widget.cleanup()
 
