@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import threading
 from datetime import date
 from typing import Callable
 
@@ -39,6 +40,7 @@ class SettingsVocabDialog(QDialog):
     reset_sub_pos_requested = Signal()
     pronounce_word_requested = Signal(str)
     vocab_removed = Signal(str)
+    _probe_done = Signal(object)  # list[dict]
 
     def __init__(
         self,
@@ -46,13 +48,16 @@ class SettingsVocabDialog(QDialog):
         get_vocab: Callable[[], list[dict]],
         initial_tab: int = 0,
         parent: QWidget | None = None,
+        probe_translations: Callable[[], list[dict]] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置与生词本 · Local Language Reactor")
-        self.resize(720, 560)
+        self.resize(720, 600)
         self._settings = settings
         self._get_vocab = get_vocab
+        self._probe_translations = probe_translations
         self._loading = True
+        self._probe_done.connect(self._on_probe_done)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -113,6 +118,22 @@ class SettingsVocabDialog(QDialog):
         f2.setSpacing(8)
 
         self._chk_cn = QCheckBox("显示双语整句中文翻译")
+        self._combo_tx = QComboBox()
+        self._combo_tx.addItem("自动（微软 → 谷歌 → MyMemory）", "auto")
+        self._combo_tx.addItem("优先微软 Edge（免 Key，推荐）", "microsoft")
+        self._combo_tx.addItem("优先 Google 翻译", "google")
+        self._combo_tx.addItem("优先 MyMemory", "mymemory")
+
+        self._btn_probe_tx = QPushButton("测试翻译源")
+        self._btn_probe_tx.clicked.connect(self._start_probe)
+        self._lbl_probe_tx = QLabel("未测试")
+        self._lbl_probe_tx.setWordWrap(True)
+        probe_row = QWidget()
+        probe_lay = QHBoxLayout(probe_row)
+        probe_lay.setContentsMargins(0, 0, 0, 0)
+        probe_lay.addWidget(self._btn_probe_tx)
+        probe_lay.addWidget(self._lbl_probe_tx, 1)
+
         self._chk_sb = QCheckBox("显示右侧字幕时间轴栏")
         self._chk_shortcuts = QCheckBox("开启 A / S / D 快捷切句（上一句 / 重播 / 下一句）")
 
@@ -131,6 +152,8 @@ class SettingsVocabDialog(QDialog):
         pos_row.addStretch(1)
 
         f2.addRow("中文译文：", self._chk_cn)
+        f2.addRow("翻译源：", self._combo_tx)
+        f2.addRow("翻译源测试：", probe_row)
         f2.addRow("侧边字幕栏：", self._chk_sb)
         f2.addRow("字幕字体：", self._combo_font)
         f2.addRow("字幕字号：", self._spin_font_size)
@@ -161,7 +184,7 @@ class SettingsVocabDialog(QDialog):
             self._chk_shortcuts,
         ):
             w.toggled.connect(self._emit_settings)
-        for c in (self._combo_trigger, self._combo_accent, self._combo_engine, self._combo_font):
+        for c in (self._combo_trigger, self._combo_accent, self._combo_engine, self._combo_font, self._combo_tx):
             c.currentIndexChanged.connect(self._emit_settings)
         self._spin_rate.valueChanged.connect(self._emit_settings)
         self._spin_font_size.valueChanged.connect(self._emit_settings)
@@ -181,6 +204,7 @@ class SettingsVocabDialog(QDialog):
         self._set_combo_data(self._combo_engine, s.audio_engine)
         self._spin_rate.setValue(s.speech_rate)
         self._chk_cn.setChecked(s.show_line_translation)
+        self._set_combo_data(self._combo_tx, s.translation_provider)
         self._chk_sb.setChecked(s.show_sidebar)
         self._set_combo_data(self._combo_font, s.font_family)
         self._spin_font_size.setValue(s.font_size)
@@ -188,6 +212,40 @@ class SettingsVocabDialog(QDialog):
         self._edit_os_key.setText(s.opensubtitles_api_key)
         self._edit_assrt_token.setText(s.assrt_token)
         self._edit_subdl_key.setText(s.subdl_api_key)
+
+    # -------------------- Translation provider probe --------------------
+    def _start_probe(self) -> None:
+        if self._probe_translations is None:
+            self._lbl_probe_tx.setText("当前环境不支持测试")
+            return
+        self._btn_probe_tx.setEnabled(False)
+        self._lbl_probe_tx.setText("测试中…")
+        probe = self._probe_translations
+
+        def _worker() -> None:
+            try:
+                results = probe()
+            except Exception:
+                results = []
+            self._probe_done.emit(results)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_probe_done(self, results: object) -> None:
+        self._btn_probe_tx.setEnabled(True)
+        names = {"microsoft": "微软", "google": "谷歌", "mymemory": "MyMemory"}
+        parts: list[str] = []
+        if isinstance(results, list):
+            for row in results:
+                if not isinstance(row, dict):
+                    continue
+                provider = str(row.get("provider", ""))
+                label = names.get(provider, provider or "未知")
+                if row.get("ok"):
+                    parts.append(f"✅ {label} {int(row.get('latency_ms', 0))}ms")
+                else:
+                    parts.append(f"❌ {label} 不可用")
+        self._lbl_probe_tx.setText(" · ".join(parts) if parts else "测试失败：无法连接任何翻译源")
 
     def sync_settings(self, settings: AppSettings) -> None:
         """Refresh UI controls from updated AppSettings without emitting change signals."""
@@ -216,6 +274,7 @@ class SettingsVocabDialog(QDialog):
         s.audio_engine = str(self._combo_engine.currentData() or "auto")
         s.speech_rate = round(self._spin_rate.value(), 2)
         s.show_line_translation = self._chk_cn.isChecked()
+        s.translation_provider = str(self._combo_tx.currentData() or "auto")
         s.show_sidebar = self._chk_sb.isChecked()
         s.font_family = str(self._combo_font.currentData() or "default")
         s.font_size = self._spin_font_size.value()

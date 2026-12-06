@@ -25,6 +25,18 @@ LINE_CACHE_LIMIT = 800
 LINE_FAIL_TTL = 90.0  # 某句取不到译文后，这段时间内不再重试
 GOOGLE_COOLDOWN = 90.0  # Google 返回 429/403 后的冷却时间
 MYMEMORY_COOLDOWN = 900.0  # MyMemory 返回 429 或配额用尽后的冷却时间
+
+# 免密钥整句翻译源。微软 Edge 网页翻译在 2026-08 改版后不再需要先取 auth token，
+# 直接 POST 字符串数组即可；它支持批量、中文质量稳定，且国内网络可直连，
+# 因此作为首选，Google / MyMemory 依次降级。
+EDGE_TRANSLATE_URL = "https://edge.microsoft.com/translate/translatetext"
+EDGE_COOLDOWN = 60.0  # 微软端点返回 4xx 后的冷却时间
+EDGE_ERROR_COOLDOWN = 15.0  # 微软端点网络异常后的冷却时间
+LINE_TX_BATCH_LIMIT = 16  # 单次批量请求最多打包多少句
+TRANSLATION_PROVIDERS = ("microsoft", "google", "mymemory")
+# Google 免费接口有两个独立限流的 host：translate.googleapis.com 经常 429，
+# 而 Chrome 扩展端使用的 clients5 往往仍然可用，两个都失败才降级到 MyMemory。
+GOOGLE_WEB_URL = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=zh-CN&q="
 MYMEMORY_QUOTA_RE = re.compile(
     r"my\s*memory\s+warning|used all available free translations|quota", re.IGNORECASE
 )
@@ -273,6 +285,9 @@ class DictionaryService:
         self._line_lock = threading.Lock()
         self._google_cooldown_until: float = 0.0
         self._mymemory_cooldown_until: float = 0.0
+        self._edge_cooldown_until: float = 0.0
+        self._google5_cooldown_until: float = 0.0
+        self._provider_pref: str = "auto"
         self._mini_dict = load_mini_dict()
         self._client = httpx.Client(
             timeout=FETCH_TIMEOUT,
@@ -295,17 +310,30 @@ class DictionaryService:
 
     def _fetch_json(self, url: str) -> Any:
         is_google = "translate.googleapis.com" in url
+        is_google5 = "clients5.google.com" in url
         is_mymemory = "mymemory.translated.net" in url
         if is_google and time.monotonic() < self._google_cooldown_until:
+            return None
+        if is_google5 and time.monotonic() < self._google5_cooldown_until:
             return None
         if is_mymemory and time.monotonic() < self._mymemory_cooldown_until:
             return None
         try:
             resp = self._client.get(url)
             if resp.status_code == 200:
-                return resp.json()
+                try:
+                    return resp.json()
+                except Exception:
+                    # 200 但返回 HTML（被风控/拦截）时也进入冷却，避免每句都重试。
+                    if is_google:
+                        self._google_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN
+                    elif is_google5:
+                        self._google5_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN
+                    return None
             if is_google and resp.status_code in (429, 403):
                 self._google_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN
+            elif is_google5 and resp.status_code in (429, 403):
+                self._google5_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN
             elif is_mymemory and resp.status_code in (429, 403, 503):
                 self._mymemory_cooldown_until = time.monotonic() + MYMEMORY_COOLDOWN
         except Exception:
@@ -439,6 +467,25 @@ class DictionaryService:
             "chinese_meanings": merge_meaning_groups(meanings),
             "examples": examples,
         }
+
+    def _fetch_google_web(self, text: str) -> str:
+        """Translate a whole line with Google, trying both free hosts.
+
+        ``translate.googleapis.com`` (gtx) is the classic free API but is the first to
+        return 429; ``clients5.google.com`` (Chrome extension host) keeps its own quota
+        and often still answers. Either success is enough for this provider.
+        """
+        res = self._fetch_google_dict(text, is_single_word=False)
+        translated = _sanitize_translation(res.get("translation")) if isinstance(res, dict) else ""
+        if translated:
+            return translated
+        if time.monotonic() < self._google5_cooldown_until:
+            return ""
+        data = self._fetch_json(GOOGLE_WEB_URL + quote(text))
+        if isinstance(data, list):
+            joined = "".join(str(part) for part in data if isinstance(part, str) and part)
+            return _sanitize_translation(joined)
+        return ""
 
     def _fetch_dictionary_api(self, word: str) -> dict[str, Any] | None:
         data = self._fetch_json(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word)}")
@@ -630,45 +677,207 @@ class DictionaryService:
 
         return entry
 
+    # -------------------- Whole-line translation --------------------
+    def set_translation_provider(self, provider: str) -> None:
+        """Prefer one provider; 'auto' keeps the Microsoft → Google → MyMemory order."""
+        value = str(provider or "auto").strip().lower()
+        self._provider_pref = value if value in TRANSLATION_PROVIDERS else "auto"
+
+    def translation_provider(self) -> str:
+        return self._provider_pref
+
+    def _provider_order(self) -> list[str]:
+        pref = self._provider_pref if self._provider_pref in TRANSLATION_PROVIDERS else ""
+        if not pref:
+            return list(TRANSLATION_PROVIDERS)
+        return [pref] + [name for name in TRANSLATION_PROVIDERS if name != pref]
+
+    def _provider_ready(self, provider: str) -> bool:
+        """True when the provider is not in a rate-limit/error cooldown."""
+        now = time.monotonic()
+        if provider == "microsoft":
+            return now >= self._edge_cooldown_until
+        if provider == "google":
+            return now >= self._google_cooldown_until or now >= self._google5_cooldown_until
+        return now >= self._mymemory_cooldown_until
+
+    def _translate_microsoft(self, texts: list[str], respect_cooldown: bool = True) -> list[str]:
+        """POST lines to Microsoft Edge's keyless web translator and return Chinese lines.
+
+        The endpoint accepts a JSON array and answers with one object per input, so a
+        whole batch of upcoming subtitles costs a single round trip.
+        """
+        items = [str(text or "") for text in texts]
+        if not items or (respect_cooldown and time.monotonic() < self._edge_cooldown_until):
+            return []
+        url = f"{EDGE_TRANSLATE_URL}?from=en&to=zh-Hans&isEnterpriseClient=false"
+        try:
+            resp = self._client.post(url, json=items, headers={"Content-Type": "application/json"})
+        except Exception:
+            self._edge_cooldown_until = time.monotonic() + EDGE_ERROR_COOLDOWN
+            return []
+        if resp.status_code != 200:
+            self._edge_cooldown_until = time.monotonic() + EDGE_COOLDOWN
+            return []
+        try:
+            data = resp.json()
+        except Exception:
+            return []
+        if not isinstance(data, list) or len(data) != len(items):
+            return []
+        out: list[str] = []
+        for item in data:
+            raw = ""
+            if isinstance(item, dict):
+                translations = item.get("translations")
+                if isinstance(translations, list) and translations and isinstance(translations[0], dict):
+                    raw = str(translations[0].get("text", ""))
+            out.append(_sanitize_translation(raw))
+        return out
+
+    def _run_provider(self, provider: str, lines: list[str], results: dict[str, str]) -> list[str]:
+        """Try one provider for the given lines and return the still-untranslated ones."""
+        remaining: list[str] = []
+        if provider == "microsoft":
+            for start in range(0, len(lines), LINE_TX_BATCH_LIMIT):
+                chunk = lines[start : start + LINE_TX_BATCH_LIMIT]
+                translated = self._translate_microsoft(chunk)
+                if len(translated) != len(chunk):
+                    # 请求失败（返回空列表）或长度对不上：整批交给下一个源。
+                    remaining.extend(chunk)
+                    continue
+                for src, cn in zip(chunk, translated):
+                    if cn:
+                        results[src] = cn
+                    else:
+                        remaining.append(src)
+            return remaining
+        if provider == "google":
+            for line in lines:
+                cn = _sanitize_translation(self._fetch_google_web(line))
+                if cn:
+                    results[line] = cn
+                else:
+                    remaining.append(line)
+            return remaining
+        if time.monotonic() < self._mymemory_cooldown_until:
+            return lines
+        for line in lines:
+            cn = _sanitize_translation(self._fetch_mymemory(line))
+            if cn:
+                results[line] = cn
+            else:
+                remaining.append(line)
+        return remaining
+
+    def _remember_line(self, line: str, translated: str) -> None:
+        if len(self._line_cache) >= LINE_CACHE_LIMIT:
+            first_key = next(iter(self._line_cache), None)
+            if first_key is not None:
+                self._line_cache.pop(first_key, None)
+        self._line_cache[line] = translated
+
+    def probe_translation_providers(self) -> list[dict[str, Any]]:
+        """Force a one-line test through every provider and report latency/success."""
+        sample = "The quick brown fox jumps over the lazy dog."
+        # 用户主动点击「测试」时忽略已有冷却，真实反映当前网络能不能用。
+        self._edge_cooldown_until = 0.0
+        self._google_cooldown_until = 0.0
+        self._google5_cooldown_until = 0.0
+        self._mymemory_cooldown_until = 0.0
+        reports: list[dict[str, Any]] = []
+        for name in TRANSLATION_PROVIDERS:
+            started = time.monotonic()
+            text = ""
+            try:
+                if name == "microsoft":
+                    out = self._translate_microsoft([sample])
+                    text = out[0] if out else ""
+                elif name == "google":
+                    text = _sanitize_translation(self._fetch_google_web(sample))
+                else:
+                    text = _sanitize_translation(self._fetch_mymemory(sample))
+            except Exception:
+                text = ""
+            reports.append(
+                {
+                    "provider": name,
+                    "ok": bool(text),
+                    "text": text,
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                }
+            )
+        return reports
+
     def translate_line(self, text: str) -> str:
         clean = str(text or "").strip()
         if not clean:
             return ""
-
         cached = self._line_cache.get(clean)
         if cached:
             return cached
-        now = time.monotonic()
-        if now < self._line_fail_until.get(clean, 0.0):
-            return ""
-        if now < self._google_cooldown_until and now < self._mymemory_cooldown_until:
-            # 两个翻译源都在冷却期：本次不发请求，也不记失败，冷却结束后自然重试。
-            return ""
+        return self.translate_lines([clean]).get(clean, "")
 
-        # 字幕每帧都会调用一次翻译；同一句必须有闸门，否则请求失败后会在每一帧
-        # 重新发起一个线程，几秒内就被 Google/MyMemory 限流，之后整段视频再无译文。
+    def translate_lines(self, texts: list[str]) -> dict[str, str]:
+        """Translate several subtitles, batching them into one request per provider.
+
+        Returns source line → Chinese for every line that succeeded. Failures are
+        remembered in ``_line_fail_until`` because the UI calls this on every position
+        tick; without that gate a dead endpoint would be hammered every frame and the
+        player would never get subtitles for the rest of the video.
+        """
+        results: dict[str, str] = {}
+        pending: list[str] = []
+        seen: set[str] = set()
+        now = time.monotonic()
+        for raw in texts or []:
+            clean = str(raw or "").strip()
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            cached = self._line_cache.get(clean)
+            if cached:
+                results[clean] = cached
+                continue
+            if now < self._line_fail_until.get(clean, 0.0):
+                continue
+            pending.append(clean)
+        if not pending:
+            return results
+        order = [name for name in self._provider_order() if self._provider_ready(name)]
+        if not order:
+            # 所有源都在冷却中：本次不发请求也不记失败，冷却结束后立刻重试。
+            return results
+
         with self._line_lock:
-            if clean in self._line_inflight:
-                return ""
-            self._line_inflight.add(clean)
+            pending = [line for line in pending if line not in self._line_inflight]
+            self._line_inflight.update(pending)
+        if not pending:
+            return results
         try:
-            google_res = self._fetch_google_dict(clean, is_single_word=False)
-            translated = _sanitize_translation(google_res["translation"]) if google_res else ""
-            if not translated:
-                translated = _sanitize_translation(self._fetch_mymemory(clean))
-            if translated:
-                if len(self._line_cache) >= LINE_CACHE_LIMIT:
-                    first_key = next(iter(self._line_cache))
-                    self._line_cache.pop(first_key, None)
-                self._line_cache[clean] = translated
-                self._line_fail_until.pop(clean, None)
-            else:
-                self._line_fail_until[clean] = time.monotonic() + LINE_FAIL_TTL
-                self._prune_line_failures()
-            return translated
+            remaining = list(pending)
+            for provider in order:
+                remaining = [line for line in remaining if line not in results]
+                if not remaining:
+                    break
+                try:
+                    remaining = self._run_provider(provider, remaining, results)
+                except Exception:
+                    # 单个翻译源内部异常（解析/网络库）不能拖垮整批，继续降级。
+                    continue
+            for line in pending:
+                translated = results.get(line, "")
+                if translated:
+                    self._remember_line(line, translated)
+                    self._line_fail_until.pop(line, None)
+                else:
+                    self._line_fail_until[line] = time.monotonic() + LINE_FAIL_TTL
+            self._prune_line_failures()
+            return results
         finally:
             with self._line_lock:
-                self._line_inflight.discard(clean)
+                for line in pending:
+                    self._line_inflight.discard(line)
 
     def _prune_line_failures(self) -> None:
         if len(self._line_fail_until) <= 512:

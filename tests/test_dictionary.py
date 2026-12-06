@@ -1,7 +1,9 @@
 """Tests for DictionaryService offline fallback and caching."""
 
+import time
+
 from local_language_reactor.config import LocalStore
-from local_language_reactor.dictionary.service import DictionaryService
+from local_language_reactor.dictionary.service import GOOGLE_WEB_URL, DictionaryService
 
 
 def test_dictionary_offline_mini_dict_and_cache(tmp_path, monkeypatch):
@@ -41,11 +43,12 @@ def test_line_translation_does_not_retry_failing_line(tmp_path, monkeypatch):
     svc = DictionaryService(LocalStore(data_dir=tmp_path))
     calls = {"n": 0}
 
-    def fake_google(_text, is_single_word=True):
+    def fake_google(_text):
         calls["n"] += 1
-        return None
+        return ""
 
-    monkeypatch.setattr(svc, "_fetch_google_dict", fake_google)
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: [])
+    monkeypatch.setattr(svc, "_fetch_google_web", fake_google)
     monkeypatch.setattr(svc, "_fetch_mymemory", lambda _text: "")
 
     for _ in range(120):
@@ -58,11 +61,12 @@ def test_line_translation_caches_and_dedupes(tmp_path, monkeypatch):
     svc = DictionaryService(LocalStore(data_dir=tmp_path))
     calls = {"n": 0}
 
-    def fake_google(_text, is_single_word=True):
+    def fake_google(_text):
         calls["n"] += 1
-        return {"translation": "你好，世界。", "chinese_meanings": [], "examples": []}
+        return "你好，世界。"
 
-    monkeypatch.setattr(svc, "_fetch_google_dict", fake_google)
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: [])
+    monkeypatch.setattr(svc, "_fetch_google_web", fake_google)
 
     for _ in range(60):
         assert svc.translate_line("Hello, world.") == "你好，世界。"
@@ -72,7 +76,8 @@ def test_line_translation_caches_and_dedupes(tmp_path, monkeypatch):
 def test_line_translation_rejects_mymemory_quota_warning(tmp_path, monkeypatch):
     """MyMemory 配额用尽时会以 200 返回英文警告，不能被当成译文显示。"""
     svc = DictionaryService(LocalStore(data_dir=tmp_path))
-    monkeypatch.setattr(svc, "_fetch_google_dict", lambda _t, is_single_word=True: None)
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: [])
+    monkeypatch.setattr(svc, "_fetch_google_web", lambda _t: "")
 
     warning = "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY."
     monkeypatch.setattr(
@@ -88,11 +93,199 @@ def test_line_translation_rejects_mymemory_quota_warning(tmp_path, monkeypatch):
 
 def test_line_translation_drops_non_chinese_output(tmp_path, monkeypatch):
     svc = DictionaryService(LocalStore(data_dir=tmp_path))
-    monkeypatch.setattr(
-        svc,
-        "_fetch_google_dict",
-        lambda _t, is_single_word=True: {"translation": "John Smith", "chinese_meanings": [], "examples": []},
-    )
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: [])
+    monkeypatch.setattr(svc, "_fetch_google_web", lambda _t: "John Smith")
     monkeypatch.setattr(svc, "_fetch_mymemory", lambda _t: "")
 
     assert svc.translate_line("John Smith") == ""
+
+
+def test_line_translation_uses_microsoft_batch_first(tmp_path, monkeypatch):
+    """微软端点一次 POST 就能返回整组句子，不应再逐句打 Google。"""
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    calls: list[list[str]] = []
+
+    def fake_ms(texts, respect_cooldown=True):
+        calls.append(list(texts))
+        return [f"译文{idx}" for idx, _ in enumerate(texts)]
+
+    monkeypatch.setattr(svc, "_translate_microsoft", fake_ms)
+    monkeypatch.setattr(
+        svc,
+        "_fetch_google_web",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Google should not be called")),
+    )
+
+    result = svc.translate_lines(["Hello.", "World.", "Hello."])
+
+    assert result == {"Hello.": "译文0", "World.": "译文1"}
+    assert calls == [["Hello.", "World."]]
+
+
+def test_microsoft_batch_partial_failure_only_retries_missing_line(tmp_path, monkeypatch):
+    """批量里只有一句拿不到中文时，只对那一句降级，其余不重复请求。"""
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    monkeypatch.setattr(
+        svc,
+        "_translate_microsoft",
+        lambda texts, respect_cooldown=True: ["你好。", ""],
+    )
+    google_calls: list[str] = []
+
+    def fake_google(text):
+        google_calls.append(text)
+        return "世界。"
+
+    monkeypatch.setattr(svc, "_fetch_google_web", fake_google)
+    monkeypatch.setattr(svc, "_fetch_mymemory", lambda _t: "")
+
+    result = svc.translate_lines(["Hello.", "John Smith"])
+
+    assert result == {"Hello.": "你好。", "John Smith": "世界。"}
+    assert google_calls == ["John Smith"]
+
+
+def test_line_translation_falls_back_to_google_when_microsoft_fails(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: [])
+    monkeypatch.setattr(svc, "_fetch_google_web", lambda _t: "你好，世界。")
+    monkeypatch.setattr(svc, "_fetch_mymemory", lambda _t: "")
+
+    assert svc.translate_line("Hello, world.") == "你好，世界。"
+
+
+def test_microsoft_provider_parses_batch_response(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return [
+                {"translations": [{"text": "你好，世界。"}]},
+                {"translations": [{"text": "早上好。"}]},
+            ]
+
+    posted: dict[str, object] = {}
+
+    class _Client:
+        @staticmethod
+        def post(url, json=None, headers=None):
+            posted["url"] = url
+            posted["json"] = json
+            return _Resp()
+
+    monkeypatch.setattr(svc, "_client", _Client())
+
+    out = svc._translate_microsoft(["Hello world.", "Good morning."])
+
+    assert out == ["你好，世界。", "早上好。"]
+    assert "edge.microsoft.com/translate/translatetext" in str(posted["url"])
+    assert "to=zh-Hans" in str(posted["url"])
+    assert posted["json"] == ["Hello world.", "Good morning."]
+
+
+def test_microsoft_provider_cools_down_after_rate_limit(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    calls = {"n": 0}
+
+    class _Resp:
+        status_code = 429
+
+        @staticmethod
+        def json():
+            return []
+
+    class _Client:
+        @staticmethod
+        def post(url, json=None, headers=None):
+            calls["n"] += 1
+            return _Resp()
+
+    monkeypatch.setattr(svc, "_client", _Client())
+
+    assert svc._translate_microsoft(["Hello."]) == []
+    assert svc._edge_cooldown_until > 0
+    assert svc._translate_microsoft(["Hello again."]) == []
+    assert calls["n"] == 1
+
+
+def test_google_web_falls_back_to_clients5_host(tmp_path, monkeypatch):
+    """translate.googleapis.com 被 429 时，Chrome 扩展主机仍需能拿到译文。"""
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    monkeypatch.setattr(svc, "_fetch_google_dict", lambda _t, is_single_word=True: None)
+    urls: list[str] = []
+
+    def fake_fetch(url):
+        urls.append(url)
+        return ["你好，世界。"] if "clients5.google.com" in url else None
+
+    monkeypatch.setattr(svc, "_fetch_json", fake_fetch)
+
+    assert svc._fetch_google_web("Hello, world.") == "你好，世界。"
+    assert urls and "clients5.google.com" in urls[0]
+
+
+def test_google5_host_rate_limit_enters_cooldown(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    class _Resp:
+        status_code = 429
+
+    class _Client:
+        @staticmethod
+        def get(_url):
+            return _Resp()
+
+    monkeypatch.setattr(svc, "_client", _Client())
+
+    assert svc._fetch_json(GOOGLE_WEB_URL + "test") is None
+    assert svc._google5_cooldown_until > 0
+
+
+def test_all_providers_cooling_does_not_mark_failure(tmp_path, monkeypatch):
+    """所有源都在冷却时不能把句子记成失败，否则冷却结束后还要再等 90 秒。"""
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    until = time.monotonic() + 60
+    svc._edge_cooldown_until = until
+    svc._google_cooldown_until = until
+    svc._google5_cooldown_until = until
+    svc._mymemory_cooldown_until = until
+    called: list[object] = []
+
+    monkeypatch.setattr(
+        svc,
+        "_translate_microsoft",
+        lambda texts, respect_cooldown=True: called.append(texts) or [],
+    )
+
+    assert svc.translate_line("Hello, world.") == ""
+    assert called == []
+    assert "Hello, world." not in svc._line_fail_until
+
+
+def test_translation_provider_preference_and_probe(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    svc.set_translation_provider("mymemory")
+    assert svc.translation_provider() == "mymemory"
+    assert svc._provider_order()[0] == "mymemory"
+
+    svc.set_translation_provider("bogus")
+    assert svc.translation_provider() == "auto"
+    assert svc._provider_order() == ["microsoft", "google", "mymemory"]
+
+    monkeypatch.setattr(svc, "_translate_microsoft", lambda _texts, respect_cooldown=True: ["测试译文"])
+    monkeypatch.setattr(
+        svc,
+        "_fetch_google_web",
+        lambda _t: (_ for _ in ()).throw(RuntimeError("blocked")),
+    )
+    monkeypatch.setattr(svc, "_fetch_mymemory", lambda _t: "")
+
+    reports = svc.probe_translation_providers()
+    assert [row["provider"] for row in reports] == ["microsoft", "google", "mymemory"]
+    assert reports[0]["ok"] is True
+    assert reports[1]["ok"] is False
+    assert reports[2]["ok"] is False

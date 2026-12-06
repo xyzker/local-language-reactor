@@ -83,6 +83,8 @@ class AppSettings:
     speech_rate: float = 1.0
     audio_engine: str = "auto"  # "auto" | "tts"
     show_line_translation: bool = False
+    # 整句中文翻译源："auto" = 微软 → 谷歌 → MyMemory 逐级降级
+    translation_provider: str = "auto"
     show_sidebar: bool = True
     auto_scroll_sidebar: bool = True
     font_family: str = "default"

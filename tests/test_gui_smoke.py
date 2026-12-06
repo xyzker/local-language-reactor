@@ -1,5 +1,7 @@
 """GUI smoke tests verifying MainWindow, dialogs, overlay, tooltip, vocab, and calibration."""
 
+import time
+
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QEnterEvent, QKeyEvent
 from PySide6.QtWidgets import QApplication, QWidget
@@ -202,6 +204,7 @@ def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):
     # Settings dialog syncs when opened after toggling
     win.open_settings_dialog(0)
     assert win._settings_dialog._chk_sb.isChecked() is False
+    assert win._settings_dialog._combo_tx.count() == 4
     win._settings_dialog.close()
     win.activateWindow()
     QApplication.processEvents()
@@ -380,3 +383,43 @@ def test_pending_translation_hides_cn_line():
 
     overlay.deleteLater()
     parent.close()
+
+
+def test_line_translation_prefetches_upcoming_cues_in_one_batch(tmp_path, monkeypatch):
+    """当前句和后面几句必须合并成一次批量翻译请求，而不是逐句发网络请求。"""
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = QApplication.instance() or QApplication([])
+
+    srt = tmp_path / "batch.srt"
+    srt.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nFirst line.\n\n"
+        "2\n00:00:03,000 --> 00:00:05,000\nSecond line.\n\n"
+        "3\n00:00:05,000 --> 00:00:07,000\nThird line.\n\n"
+        "4\n00:00:07,000 --> 00:00:09,000\nFourth line.\n",
+        encoding="utf-8",
+    )
+
+    win = MainWindow()
+    try:
+        win.load_external_subtitle(srt)
+        batches: list[list[str]] = []
+
+        def fake_translate(lines):
+            batches.append(list(lines))
+            return {line: f"第{idx}句译文" for idx, line in enumerate(lines)}
+
+        monkeypatch.setattr(win.dict_service, "translate_lines", fake_translate)
+        win._toggle_setting("show_line_translation")
+        win._on_video_position(1500)
+
+        deadline = time.time() + 3
+        while win._pending_line_tx and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+
+        assert batches, "no translation batch was scheduled"
+        assert len(batches[0]) >= 2, "current cue and the next one should share one request"
+        assert win._line_translations.get("First line.") == "第0句译文"
+        assert win._sidebar._model._line_translations.get("First line.") == "第0句译文"
+    finally:
+        win.close()

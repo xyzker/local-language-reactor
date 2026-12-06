@@ -84,9 +84,10 @@ FULLSCREEN_TOP_BAR_HEIGHT = 40
 FULLSCREEN_TOP_REVEAL_MARGIN = 96
 FULLSCREEN_TOP_LEAVE_HIDE_DELAY_MS = 350
 PLAYBACK_SAVE_INTERVAL_SEC = 5.0
-# 「中文译文」取译文的节奏控制：同一句最短重试间隔 + 最大并行请求数。
+# 「中文译文」取译文的节奏控制：同一句最短重试间隔 + 最大并行句数。
 LINE_TX_MIN_INTERVAL_SEC = 4.0
-LINE_TX_MAX_INFLIGHT = 3
+LINE_TX_MAX_INFLIGHT = 8
+LINE_TX_PREFETCH = 3  # 除当前句外，额外预取后面几句（批量一次请求）
 
 # Audio track labels use friendly Chinese names for common mpv/ISO-639 language codes.
 AUDIO_LANG_NAMES = {
@@ -334,7 +335,7 @@ class MainWindow(QMainWindow):
     """Main Language Reactor local player window."""
 
     _dict_lookup_done = Signal(int, str, str, object)  # seq, word, display_word, WordEntry|None
-    _line_tx_done = Signal(str, str)  # en_text, cn_text
+    _line_tx_batch_done = Signal(list, dict)  # en_texts, {en_text: cn_text}
     _embedded_scan_done = Signal(str, list)  # video_path, list[SubtitleTrack]
 
     def __init__(self, initial_video: str = "") -> None:
@@ -823,7 +824,7 @@ class MainWindow(QMainWindow):
 
         # Background workers
         self._dict_lookup_done.connect(self._on_dict_lookup_done)
-        self._line_tx_done.connect(self._on_line_tx_done)
+        self._line_tx_batch_done.connect(self._on_line_tx_batch_done)
         self._embedded_scan_done.connect(self._on_embedded_scan_done)
 
     # -------------------- Video & Subtitle Loading --------------------
@@ -1430,49 +1431,68 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 cue = self._cues[idx]
                 cn = cue.secondary_text or self._line_translations.get(cue.text, "")
-                if self.settings.show_line_translation and not cn:
-                    self._request_line_translation(cue.text)
                 if self.settings.show_line_translation:
-                    for k in (1, 2):
+                    # 当前句 + 后面几句一起批量请求，一次网络往返拿到多条译文。
+                    wanted = [] if cue.secondary_text else [cue.text]
+                    for k in range(1, LINE_TX_PREFETCH + 1):
                         if idx + k < len(self._cues):
                             nxt = self._cues[idx + k]
-                            if not nxt.secondary_text and nxt.text not in self._line_translations:
-                                self._request_line_translation(nxt.text)
+                            if not nxt.secondary_text:
+                                wanted.append(nxt.text)
+                    self._request_line_translations(wanted)
                 self._overlay.set_subtitle(cue.text, cn)
             else:
                 self._overlay.set_subtitle("", "")
         elif self._mpv_sub_fallback:
             cn = self._line_translations.get(self._mpv_sub_fallback, "")
             if self.settings.show_line_translation and not cn:
-                self._request_line_translation(self._mpv_sub_fallback)
+                self._request_line_translations([self._mpv_sub_fallback])
             self._overlay.set_subtitle(self._mpv_sub_fallback, cn)
         else:
             self._overlay.set_subtitle("", "")
 
     def _request_line_translation(self, en_text: str) -> None:
-        if not en_text or en_text in self._line_translations or en_text in self._pending_line_tx:
-            return
-        if len(self._pending_line_tx) >= LINE_TX_MAX_INFLIGHT:
+        self._request_line_translations([en_text])
+
+    def _request_line_translations(self, texts: list[str]) -> None:
+        if not texts:
             return
         now = time.monotonic()
-        if now - self._line_tx_attempt.get(en_text, 0.0) < LINE_TX_MIN_INTERVAL_SEC:
+        todo: list[str] = []
+        for raw in texts:
+            en_text = str(raw or "").strip()
+            if not en_text or en_text in self._line_translations or en_text in self._pending_line_tx:
+                continue
+            if now - self._line_tx_attempt.get(en_text, 0.0) < LINE_TX_MIN_INTERVAL_SEC:
+                continue
+            if en_text not in todo:
+                todo.append(en_text)
+        if not todo or len(self._pending_line_tx) >= LINE_TX_MAX_INFLIGHT:
             return
+        room = max(1, LINE_TX_MAX_INFLIGHT - len(self._pending_line_tx))
+        todo = todo[:room]
         if len(self._line_tx_attempt) > 600:
             self._line_tx_attempt.clear()
-        self._line_tx_attempt[en_text] = now
-        self._pending_line_tx.add(en_text)
+        for en_text in todo:
+            self._line_tx_attempt[en_text] = now
+            self._pending_line_tx.add(en_text)
 
         def _worker() -> None:
-            tx = self.dict_service.translate_line(en_text)
-            self._line_tx_done.emit(en_text, tx)
+            # 同一个线程里批量取译文：微软端点一次 POST 就能返回整组句子。
+            self._line_tx_batch_done.emit(todo, self.dict_service.translate_lines(todo))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_line_tx_done(self, en_text: str, cn_text: str) -> None:
-        self._pending_line_tx.discard(en_text)
-        if cn_text:
-            self._line_translations[en_text] = cn_text
-            self._sidebar.set_line_translation(en_text, cn_text)
+    def _on_line_tx_batch_done(self, covered: list, translations: dict) -> None:
+        changed = False
+        for en_text in covered or []:
+            self._pending_line_tx.discard(en_text)
+            cn_text = translations.get(en_text, "") if isinstance(translations, dict) else ""
+            if cn_text and not self._line_translations.get(en_text):
+                self._line_translations[en_text] = cn_text
+                self._sidebar.set_line_translation(en_text, cn_text)
+                changed = True
+        if changed:
             self._sync_subtitle()
 
     # -------------------- Hover / Click Word Lookup & Tooltip --------------------
@@ -1700,6 +1720,7 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self) -> None:
         s = self.settings
+        self.dict_service.set_translation_provider(s.translation_provider)
         font_family = get_font_family(s.font_family)
         sidebar_visible = self._effective_sidebar_visible()
 
@@ -1832,6 +1853,7 @@ class MainWindow(QMainWindow):
                 get_vocab=lambda: self.vocab_list,
                 initial_tab=tab_idx,
                 parent=self,
+                probe_translations=self.dict_service.probe_translation_providers,
             )
             self._settings_dialog.settings_changed.connect(self._on_settings_dialog_changed)
             self._settings_dialog.reset_sub_pos_requested.connect(self._overlay.reset_position)
