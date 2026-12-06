@@ -10,7 +10,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QCursor, QDragEnterEvent, QDropEvent, QHoverEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QDragEnterEvent, QDropEvent, QHoverEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -82,6 +82,77 @@ PLAYBACK_SAVE_INTERVAL_SEC = 5.0
 # 「中文译文」取译文的节奏控制：同一句最短重试间隔 + 最大并行请求数。
 LINE_TX_MIN_INTERVAL_SEC = 4.0
 LINE_TX_MAX_INFLIGHT = 3
+
+# Audio track labels use friendly Chinese names for common mpv/ISO-639 language codes.
+AUDIO_LANG_NAMES = {
+    "eng": "英语",
+    "en": "英语",
+    "jpn": "日语",
+    "ja": "日语",
+    "chi": "中文",
+    "zho": "中文",
+    "zh": "中文",
+    "kor": "韩语",
+    "ko": "韩语",
+    "fra": "法语",
+    "fre": "法语",
+    "fr": "法语",
+    "deu": "德语",
+    "ger": "德语",
+    "de": "德语",
+    "spa": "西班牙语",
+    "es": "西班牙语",
+    "rus": "俄语",
+    "ru": "俄语",
+    "ita": "意大利语",
+    "it": "意大利语",
+    "por": "葡萄牙语",
+    "pt": "葡萄牙语",
+    "tha": "泰语",
+    "th": "泰语",
+    "hin": "印地语",
+    "hi": "印地语",
+    "ara": "阿拉伯语",
+    "ar": "阿拉伯语",
+}
+
+
+def _audio_track_id(track: object) -> int | None:
+    """Extract a usable mpv audio track id from a track-list dict."""
+    if not isinstance(track, dict):
+        return None
+    try:
+        aid = int(track.get("id"))
+    except (TypeError, ValueError):
+        return None
+    return aid if aid > 0 else None
+
+
+def format_audio_track_label(track: dict, index: int) -> str:
+    """Build a compact human-readable label such as `2 · 日语 · AC3 6ch`."""
+    parts: list[str] = [str(index)]
+    title = str(track.get("title") or "").strip()
+    lang = str(track.get("lang") or "").strip()
+    lang_name = AUDIO_LANG_NAMES.get(lang.lower(), lang)
+    if title and lang_name and title.lower() != lang_name.lower():
+        parts.append(f"{lang_name} · {title}")
+    elif title:
+        parts.append(title)
+    elif lang_name:
+        parts.append(lang_name)
+    else:
+        parts.append("音轨")
+
+    extras: list[str] = []
+    codec = str(track.get("codec") or "").strip().upper()
+    if codec:
+        extras.append(codec)
+    channels = track.get("channels")
+    if isinstance(channels, int) and channels > 0:
+        extras.append(f"{channels}ch")
+    if extras:
+        parts.append(" ".join(extras))
+    return " · ".join(parts)
 
 
 class SeekSlider(QSlider):
@@ -288,6 +359,9 @@ class MainWindow(QMainWindow):
         self._video_pos_ms = 0
         self._pending_resume_pos_ms = 0
         self._pending_restore_track_id = ""
+        self._pending_audio_restore_id = ""
+        self._audio_tracks: list[dict] = []
+        self._audio_action_group: QActionGroup | None = None
         self._last_state_save_ts = 0.0
         self._suppress_state_save = False
         self._tracks: list[SubtitleTrack] = []
@@ -434,7 +508,9 @@ class MainWindow(QMainWindow):
         self._btn_row_widget.setMouseTracking(True)
         btn_row = QHBoxLayout(self._btn_row_widget)
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(5)
+        btn_row.setSpacing(3)
+        # Slightly denser buttons keep the growing toolbar within the default 1320px window.
+        self._btn_row_widget.setStyleSheet("QPushButton { padding: 5px 6px; }")
 
         self._btn_play = QPushButton("▶ 播放")
         self._btn_play.setObjectName("primaryBtn")
@@ -462,6 +538,12 @@ class MainWindow(QMainWindow):
         self._vol_slider.setFixedWidth(90)
         self._vol_slider.setValue(self.settings.volume)
         btn_row.addWidget(self._vol_slider)
+
+        btn_row.addSpacing(8)
+        self._btn_audio = QPushButton("音轨 ▾")
+        self._btn_audio.setToolTip("切换音轨（多音轨视频可切换配音 / 语言）")
+        self._btn_audio.setEnabled(False)
+        btn_row.addWidget(self._btn_audio)
 
         btn_row.addStretch(1)
 
@@ -604,6 +686,11 @@ class MainWindow(QMainWindow):
         act_fix_audio.triggered.connect(lambda _checked=False: self._video_widget.restart_audio_output())
         play_menu.addAction(act_fix_audio)
 
+        play_menu.addSeparator()
+        self._audio_menu = play_menu.addMenu("音轨")
+        self._audio_menu.setToolTipsVisible(True)
+        self._rebuild_audio_menu(None)
+
         learn_menu = mb.addMenu("学习(&L)")
         act_vocab = QAction("生词本与导出 CSV...", self)
         act_vocab.setShortcut("Ctrl+B")
@@ -676,6 +763,7 @@ class MainWindow(QMainWindow):
         self._video_widget.duration_changed.connect(self._on_video_duration)
         self._video_widget.pause_changed.connect(self._on_video_pause_changed)
         self._video_widget.file_loaded.connect(self._on_video_file_loaded)
+        self._video_widget.tracks_changed.connect(self._on_tracks_changed)
         self._video_widget.mpv_sub_text_changed.connect(self._on_mpv_sub_fallback)
         self._stage.clicked.connect(self._on_stage_clicked)
         self._stage.double_clicked.connect(self._on_stage_double_clicked)
@@ -687,6 +775,7 @@ class MainWindow(QMainWindow):
         self._btn_next_cue.clicked.connect(lambda: self.jump_cue("d"))
         self._speed_combo.currentIndexChanged.connect(self._on_speed_changed)
         self._vol_slider.valueChanged.connect(self._on_volume_changed)
+        self._btn_audio.clicked.connect(self._show_audio_menu)
         self._seek_slider.sliderPressed.connect(self._on_seek_pressed)
         self._seek_slider.sliderReleased.connect(self._on_seek_released)
         self._seek_slider.sliderMoved.connect(self._on_seek_moved)
@@ -794,6 +883,9 @@ class MainWindow(QMainWindow):
 
         self._pending_resume_pos_ms = resume_pos_ms
         self._pending_restore_track_id = ""
+        self._audio_tracks = []
+        self._pending_audio_restore_id = str(saved_state.audio_track_id if saved_state else "").strip()
+        self._sync_audio_track_ui(None)
         self._video_pos_ms = resume_pos_ms
         self._video_duration_ms = saved_state.duration_ms if saved_state else 0
         self._seek_slider.blockSignals(True)
@@ -1032,6 +1124,12 @@ class MainWindow(QMainWindow):
             sub_file_path = ""
             sub_source = ""
 
+        if self._pending_audio_restore_id and prev is not None:
+            audio_track_id = prev.audio_track_id
+        else:
+            current_aid = self._video_widget.get_audio_track_id()
+            audio_track_id = str(current_aid) if current_aid is not None else ""
+
         state = VideoPlaybackState(
             video_path=self._video_path,
             position_ms=pos_ms,
@@ -1039,6 +1137,7 @@ class MainWindow(QMainWindow):
             subtitle_track_id=sub_track_id,
             subtitle_file_path=sub_file_path,
             subtitle_source=sub_source,
+            audio_track_id=audio_track_id,
             updated_at=time.time(),
         )
         self._playback_history[key] = state
@@ -1048,6 +1147,7 @@ class MainWindow(QMainWindow):
     def _on_video_file_loaded(self, loaded_path: str) -> None:
         if not self._video_path or normalize_video_key(loaded_path) != normalize_video_key(self._video_path):
             return
+        self._finalize_audio_restore()
         target_ms = self._pending_resume_pos_ms
         if target_ms <= 0:
             return
@@ -1106,6 +1206,108 @@ class MainWindow(QMainWindow):
         self._mpv_sub_fallback = text
         if not self._cues:
             self._sync_subtitle()
+
+    # -------------------- Audio track selection --------------------
+    def _on_tracks_changed(self, tracks: list) -> None:
+        """Refresh audio-track choices from libmpv's track-list property."""
+        self._audio_tracks = [
+            track
+            for track in (tracks or [])
+            if isinstance(track, dict)
+            and str(track.get("type") or "") == "audio"
+            and _audio_track_id(track) is not None
+        ]
+        self._maybe_restore_audio_track()
+        self._sync_audio_track_ui(self._video_widget.get_audio_track_id())
+
+    def _sync_audio_track_ui(self, current_aid: int | None) -> None:
+        current_label = ""
+        for i, track in enumerate(self._audio_tracks):
+            if _audio_track_id(track) == current_aid:
+                current_label = format_audio_track_label(track, i + 1)
+                break
+
+        self._btn_audio.setEnabled(bool(self._audio_tracks))
+        if current_label:
+            self._btn_audio.setToolTip(f"当前音轨：{current_label}\n点击切换音轨（选择会按视频自动记住）")
+        elif self._audio_tracks:
+            self._btn_audio.setToolTip("点击切换音轨（选择会按视频自动记住）")
+        else:
+            self._btn_audio.setToolTip("当前视频没有可切换的音轨")
+        self._rebuild_audio_menu(current_aid)
+
+    def _show_audio_menu(self) -> None:
+        if not self._video_path or not self._audio_tracks:
+            return
+        pos = self._btn_audio.mapToGlobal(QPoint(0, 0))
+        pos.setY(max(0, pos.y() - self._audio_menu.sizeHint().height()))
+        self._audio_menu.popup(pos)
+
+    def _on_audio_action_triggered(self, aid: int) -> None:
+        # Switching rebuilds the menu and deletes the action that is firing right now;
+        # defer it until Qt has finished dispatching the trigger.
+        QTimer.singleShot(0, lambda: self._select_audio_track(aid))
+
+    def _rebuild_audio_menu(self, current_aid: int | None) -> None:
+        self._audio_menu.clear()
+        if self._audio_action_group is None:
+            self._audio_action_group = QActionGroup(self)
+            self._audio_action_group.setExclusive(True)
+        if not self._audio_tracks:
+            empty = self._audio_menu.addAction("（当前视频没有音轨）")
+            empty.setEnabled(False)
+            return
+        for i, track in enumerate(self._audio_tracks):
+            aid = _audio_track_id(track)
+            if aid is None:
+                continue
+            act = QAction(format_audio_track_label(track, i + 1), self._audio_menu)
+            act.setData(aid)
+            act.setCheckable(True)
+            act.setChecked(aid == current_aid)
+            act.triggered.connect(
+                lambda _checked=False, target=aid: self._on_audio_action_triggered(target)
+            )
+            self._audio_action_group.addAction(act)
+            self._audio_menu.addAction(act)
+
+    def _select_audio_track(self, aid: int, save: bool = True) -> None:
+        if not self._video_path or not isinstance(aid, int) or aid <= 0:
+            return
+        if not any(_audio_track_id(track) == aid for track in self._audio_tracks):
+            return
+        self._pending_audio_restore_id = ""
+        self._video_widget.set_audio_track(aid)
+        self._sync_audio_track_ui(aid)
+        if save:
+            self._save_current_video_state(force=True)
+
+    def _maybe_restore_audio_track(self) -> None:
+        raw = self._pending_audio_restore_id
+        if not raw:
+            return
+        try:
+            target = int(raw)
+        except (TypeError, ValueError):
+            self._pending_audio_restore_id = ""
+            return
+        if not any(_audio_track_id(track) == target for track in self._audio_tracks):
+            return
+        if self._video_widget.get_audio_track_id() == target:
+            # libmpv already auto-selected this track; nothing to do.
+            self._pending_audio_restore_id = ""
+            return
+        self._select_audio_track(target, save=False)
+
+    def _finalize_audio_restore(self) -> None:
+        """Apply the saved audio track once the new file's track list is available."""
+        if not self._pending_audio_restore_id:
+            return
+        self._maybe_restore_audio_track()
+        if self._pending_audio_restore_id and self._audio_tracks:
+            # Saved id no longer exists (e.g. remuxed file): keep libmpv's automatic pick.
+            self._pending_audio_restore_id = ""
+            self._sync_audio_track_ui(self._video_widget.get_audio_track_id())
 
     def _toggle_play_pause(self) -> None:
         self._last_stage_click_prev_paused = None

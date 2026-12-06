@@ -398,6 +398,38 @@ class MpvVideoWidget(QOpenGLWidget):
         except Exception:
             pass
 
+    def set_audio_track(self, aid: int | str) -> None:
+        """Select an audio track by mpv track id ('auto' / 'no' are also accepted)."""
+        if not self._mpv_ready():
+            return
+        try:
+            value: int | str = aid if isinstance(aid, str) else max(1, int(aid))
+        except (TypeError, ValueError):
+            return
+        # Cancel an in-flight self-heal restore so it cannot overwrite the user's choice.
+        self._audio_restore_timer.stop()
+        self._reopen_aid_target = None
+        try:
+            self.mpv.aid = value
+        except Exception:
+            pass
+
+    def get_audio_track_id(self) -> int | None:
+        """Return the active mpv audio track id, or None when audio is unavailable/disabled."""
+        if not self._mpv_ready():
+            return None
+        try:
+            aid = self.mpv.aid
+        except Exception:
+            return None
+        if isinstance(aid, bool) or aid is None:
+            return None
+        try:
+            value = int(aid)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
     def set_native_subtitle_visible(self, visible: bool, sid: int | None = None) -> None:
         if not self._mpv_ready():
             return

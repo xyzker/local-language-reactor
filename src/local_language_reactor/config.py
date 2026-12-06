@@ -167,6 +167,7 @@ class VideoPlaybackState:
     subtitle_track_id: str = ""
     subtitle_file_path: str = ""
     subtitle_source: str = ""
+    audio_track_id: str = ""
     updated_at: float = 0.0
 
     @classmethod
@@ -183,6 +184,7 @@ class VideoPlaybackState:
             subtitle_track_id=str(raw.get("subtitle_track_id") or ""),
             subtitle_file_path=str(raw.get("subtitle_file_path") or ""),
             subtitle_source=str(raw.get("subtitle_source") or ""),
+            audio_track_id=str(raw.get("audio_track_id") or ""),
             updated_at=max(0.0, _safe_float(raw.get("updated_at"), 0.0)),
         )
 

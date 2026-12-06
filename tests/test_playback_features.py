@@ -6,10 +6,10 @@ import time
 import wave
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from local_language_reactor.config import LocalStore, VideoPlaybackState, normalize_video_key
 from local_language_reactor.player.engine import MpvVideoWidget
@@ -42,6 +42,7 @@ def test_playback_history_store_roundtrip_and_eviction(tmp_path):
         subtitle_track_id="file:D:\\subs\\a.srt",
         subtitle_file_path="D:\\subs\\a.srt",
         subtitle_source="external",
+        audio_track_id="2",
         updated_at=100.0,
     )
     store.upsert_video_state(state_a)
@@ -52,6 +53,7 @@ def test_playback_history_store_roundtrip_and_eviction(tmp_path):
     assert loaded.duration_ms == 120_000
     assert loaded.subtitle_file_path == "D:\\subs\\a.srt"
     assert loaded.subtitle_source == "external"
+    assert loaded.audio_track_id == "2"
 
     # Eviction keeps newest updated_at entries
     history = {}
@@ -332,6 +334,156 @@ def test_reopen_video_restores_embedded_mkv_track_async(tmp_path, monkeypatch):
     win2.close()
 
 
+AUDIO_TRACK_LIST = [
+    {"id": 1, "type": "video", "codec": "hevc", "selected": True},
+    {"id": 2, "type": "audio", "codec": "aac", "lang": "jpn", "channels": 2, "selected": True},
+    {"id": 3, "type": "audio", "codec": "ac3", "lang": "eng", "title": "Commentary", "channels": 6},
+    {"id": 4, "type": "sub", "codec": "subrip", "lang": "eng"},
+]
+
+
+def test_audio_track_selection_ui_and_restore(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    _ensure_qt_app()
+
+    from local_language_reactor.ui import main_window as main_window_mod
+
+    class FakeMpvWidget(QWidget):
+        """Minimal mpv surface so this UI test never spawns a real libmpv instance."""
+
+        position_changed = Signal(int)
+        duration_changed = Signal(int)
+        pause_changed = Signal(bool)
+        file_loaded = Signal(str)
+        tracks_changed = Signal(list)
+        mpv_sub_text_changed = Signal(str)
+
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent)
+            self.current_aid = 2
+            self.selected: list[int] = []
+
+        def load_video(self, *_args, **_kwargs) -> None:
+            pass
+
+        def set_volume(self, _volume: int) -> None:
+            pass
+
+        def set_speed(self, _speed: float) -> None:
+            pass
+
+        def get_duration_ms(self) -> int:
+            return 0
+
+        def get_position_ms(self) -> int:
+            return 0
+
+        def seek_ms(self, _target_ms: int, exact: bool = True) -> None:
+            pass
+
+        def is_paused(self) -> bool:
+            return True
+
+        def set_paused(self, _paused: bool) -> None:
+            pass
+
+        def toggle_pause(self) -> bool:
+            return False
+
+        def restart_audio_output(self) -> None:
+            pass
+
+        def set_native_subtitle_visible(self, _visible: bool, sid: int | None = None) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            pass
+
+        def set_audio_track(self, aid) -> None:
+            self.selected.append(aid)
+            if isinstance(aid, int):
+                self.current_aid = aid
+
+        def get_audio_track_id(self) -> int | None:
+            return self.current_aid
+
+    monkeypatch.setattr(main_window_mod, "MpvVideoWidget", FakeMpvWidget)
+
+    video = tmp_path / "multi_audio.mkv"
+    video.write_bytes(b"")
+
+    win = MainWindow()
+    win.resize(1100, 700)
+    win.show()
+    QApplication.processEvents()
+    try:
+        widget = win._video_widget
+        win.open_video_file(video)
+        win._on_tracks_changed(AUDIO_TRACK_LIST)
+        QApplication.processEvents()
+
+        # Only audio tracks are listed, labelled with friendly language names
+        actions = [a for a in win._audio_menu.actions() if a.isCheckable()]
+        assert [a.data() for a in actions] == [2, 3]
+        assert "日语" in actions[0].text()
+        assert "英语" in actions[1].text()
+        assert actions[0].isChecked() is True
+        assert actions[1].isChecked() is False
+
+        # The selector lives in the bottom toolbar, not next to the progress bar
+        assert win._btn_audio.parentWidget() is win._btn_row_widget
+        assert win._btn_audio.isEnabled() is True
+        assert "1 · 日语" in win._btn_audio.toolTip()
+
+        # Choosing from the toolbar menu switches the track and persists the choice
+        actions[1].trigger()
+        QApplication.processEvents()
+        assert widget.selected[-1] == 3
+        assert widget.current_aid == 3
+        assert win.store.get_video_state(video).audio_track_id == "3"
+        refreshed_actions = [a for a in win._audio_menu.actions() if a.isCheckable()]
+        assert refreshed_actions[1].isChecked() is True
+
+        # Choosing another track from the menu works too
+        refreshed_actions[0].trigger()
+        QApplication.processEvents()
+        assert widget.selected[-1] == 2
+        assert win.store.get_video_state(video).audio_track_id == "2"
+
+        # Reopening the video restores the stored track once its track list arrives
+        other = tmp_path / "other.mkv"
+        other.write_bytes(b"")
+        win.open_video_file(other)  # saves video's audio choice before leaving it
+        widget.current_aid = 3  # simulate libmpv auto-selecting a different track
+        win.open_video_file(video)
+        assert win._pending_audio_restore_id == "2"
+        win._on_tracks_changed(AUDIO_TRACK_LIST)
+        QApplication.processEvents()
+        assert widget.selected[-1] == 2
+        assert widget.current_aid == 2
+        assert win._pending_audio_restore_id == ""
+        checked_actions = [a for a in win._audio_menu.actions() if a.isCheckable() and a.isChecked()]
+        assert [a.data() for a in checked_actions] == [2]
+
+        # A stale saved id that no longer exists is dropped after the file fully loads
+        remuxed = tmp_path / "remuxed.mkv"
+        remuxed.write_bytes(b"")
+        stale_state = VideoPlaybackState(video_path=str(remuxed), audio_track_id="9")
+        win._playback_history[normalize_video_key(remuxed)] = stale_state
+        win.store.upsert_video_state(stale_state)
+        widget.current_aid = 2
+        win.open_video_file(remuxed)
+        assert win._pending_audio_restore_id == "9"
+        win._on_tracks_changed(AUDIO_TRACK_LIST)
+        assert win._pending_audio_restore_id == "9"
+        before = len(widget.selected)
+        win._finalize_audio_restore()
+        assert win._pending_audio_restore_id == ""
+        assert len(widget.selected) == before
+    finally:
+        win.close()
+
+
 def test_mpv_engine_load_video_start_ms(tmp_path):
     _ensure_qt_app()
     wav_path = tmp_path / "tone.wav"
@@ -354,6 +506,39 @@ def test_mpv_engine_load_video_start_ms(tmp_path):
     assert loaded_paths == [str(wav_path.resolve())]
     assert widget.get_position_ms() >= 4200
     widget.cleanup()
+
+
+def test_mpv_engine_audio_track_switch(tmp_path):
+    _ensure_qt_app()
+    wav_path = tmp_path / "tone.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 8000 * 3)
+
+    widget = MpvVideoWidget()
+    try:
+        track_lists: list[list] = []
+        widget.tracks_changed.connect(track_lists.append)
+        widget.load_video(wav_path)
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not any(
+            isinstance(t, dict) and t.get("type") == "audio" for tracks in track_lists for t in tracks
+        ):
+            QApplication.processEvents()
+            time.sleep(0.02)
+
+        audio_tracks = [
+            t for tracks in track_lists for t in tracks if isinstance(t, dict) and t.get("type") == "audio"
+        ]
+        assert audio_tracks
+        assert widget.get_audio_track_id() == audio_tracks[0]["id"]
+        widget.set_audio_track(audio_tracks[0]["id"])
+        assert widget.get_audio_track_id() == audio_tracks[0]["id"]
+    finally:
+        widget.cleanup()
 
 
 def test_fullscreen_control_bar_auto_hide_and_mouse_move_reveal(tmp_path, monkeypatch):
