@@ -118,3 +118,27 @@ def test_asd_cue_navigation():
     assert find_navigation_target(cues, starts, 5000, "a") == 0
     assert find_navigation_target(cues, starts, 5000, "s") == 0
     assert find_navigation_target(cues, starts, 5000, "d") == 1
+
+
+def test_bilingual_cue_ratio_helpers():
+    from local_language_reactor.subtitles.parser import bilingual_cue_ratio, cue_is_bilingual
+
+    bilingual = parse_subtitle_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there\n你好\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\nHow are you?\n你好吗？\n"
+    )
+    assert bilingual_cue_ratio(bilingual) == 1.0
+    assert all(cue_is_bilingual(c) for c in bilingual)
+
+    chinese_only = parse_subtitle_text("1\n00:00:01,000 --> 00:00:02,000\n你好\n")
+    assert bilingual_cue_ratio(chinese_only) == 0.0
+    assert not cue_is_bilingual(chinese_only[0])
+
+    mixed = parse_subtitle_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there\n你好\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\nNo translation here\n"
+    )
+    assert cue_is_bilingual(mixed[0])
+    assert not cue_is_bilingual(mixed[1])
+    assert bilingual_cue_ratio(mixed) == 0.5
+    assert bilingual_cue_ratio([]) == 0.0

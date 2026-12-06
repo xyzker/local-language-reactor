@@ -49,7 +49,12 @@ from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone_cues, shift_cues
 from local_language_reactor.subtitles.extract import extract_mkv_text_subtitles
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
-from local_language_reactor.subtitles.parser import SUBTITLE_EXTENSIONS, discover_local_subtitles, load_subtitle_file
+from local_language_reactor.subtitles.parser import (
+    SUBTITLE_EXTENSIONS,
+    bilingual_cue_ratio,
+    discover_local_subtitles,
+    load_subtitle_file,
+)
 from local_language_reactor.ui import enable_mouse_tracking, load_app_icon
 from local_language_reactor.ui.overlay import SubtitleOverlay
 from local_language_reactor.ui.settings_dialog import SettingsVocabDialog
@@ -1784,7 +1789,21 @@ class MainWindow(QMainWindow):
                         )
                 except Exception:
                     pass
-        self.load_external_subtitle(best, source="downloaded")
+        if self.load_external_subtitle(best, source="downloaded"):
+            self._maybe_enable_bilingual_cn()
+
+    def _maybe_enable_bilingual_cn(self) -> None:
+        """Auto-show the Chinese line when a downloaded subtitle is genuinely ZH-EN dual-language."""
+        if not self._cues or self.settings.show_line_translation:
+            return
+        if bilingual_cue_ratio(self._cues) < 0.45:
+            return
+        self.settings.show_line_translation = True
+        self._apply_settings()
+        if self._settings_dialog is not None:
+            self._settings_dialog.sync_settings(self.settings)
+        self._sidebar.set_cues(self._cues, f"已加载 {len(self._cues)} 句 · 中英双语（已自动开启中文）")
+        self._sync_subtitle()
 
     def _rescan_all_tracks(self) -> None:
         if not self._video_path:

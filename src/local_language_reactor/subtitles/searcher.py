@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urljoin
@@ -23,7 +23,12 @@ from urllib.parse import quote, unquote, urljoin
 import httpx
 
 from local_language_reactor.subtitles.models import SubtitleSearchResult
-from local_language_reactor.subtitles.parser import SUBTITLE_EXTENSIONS
+from local_language_reactor.subtitles.parser import (
+    SUBTITLE_EXTENSIONS,
+    bilingual_cue_ratio,
+    decode_subtitle_bytes,
+    parse_subtitle_text,
+)
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 OS_LEGACY_HEADERS = {"X-User-Agent": "TemporaryUserAgent", "User-Agent": "TemporaryUserAgent"}
@@ -44,6 +49,77 @@ ZH_TITLE_RE = re.compile(
     r"(?:^|[._\-\s\[(])(zh|zht|zhs|zho|chi|chs|cht|chs&eng|cht&eng|bilingual)(?:$|[._\-\s\])])",
     re.IGNORECASE,
 )
+
+# Strong evidence that a release/title names a Chinese-English dual-language subtitle.
+BILINGUAL_TAG_RE = re.compile(
+    r"(双语|中英|英中|简英|繁英|英简|英繁|双字|中英对照|双语字幕|内封双语|内嵌双语|"
+    r"(简体|繁体|中文|中字)\s*[&+/、]\s*(英文|英语)|"
+    r"(英文|英语)\s*[&+/、]\s*(简体|繁体|中文|中字)|"
+    r"\b(chs|cht|chi|zho|zh|cn|sc|tc|zh-cn|zh-tw)\s*[&+_./\-]\s*(eng|en|english)\b|"
+    r"\b(eng|en|english)\s*[&+_./\-]\s*(chs|cht|chi|zho|zh|cn|sc|tc)\b|"
+    r"\b(?:eng|en)(?:chs|cht)\b|\b(?:chs|cht)(?:eng|en)\b|"
+    r"bilingual|dual[\s._-]?(language|sub(?:title)?s?)|"
+    r"english\s*[&/+]?\s*(and\s*)?chinese|chinese\s*[&/+]?\s*(and\s*)?english)",
+    re.IGNORECASE,
+)
+CHINESE_TOKEN_RE = re.compile(
+    r"(中文|简体|繁体|简中|繁中|中字|中文字幕|chinese|\bchs\b|\bcht\b|\bchi\b|\bzho\b|\bzh\b|\bcn\b)",
+    re.IGNORECASE,
+)
+ENGLISH_TOKEN_RE = re.compile(r"(英文|英语|英文字幕|英字|english|\beng\b|\ben\b)", re.IGNORECASE)
+
+
+BILINGUAL_VERIFY_LIMIT = 10  # Max candidates whose actual content is inspected per search
+BILINGUAL_MIN_RATIO = 0.45  # Fraction of cues that must carry ZH+EN to count as bilingual
+BILINGUAL_MIN_CUES = 3
+
+
+def bilingual_metadata_score(*texts: str) -> int:
+    """Score how strongly metadata (title/language/release) claims a ZH-EN bilingual subtitle.
+
+    ``2`` = explicit bilingual marker (``双语`` / ``中英`` / ``chs&eng`` / ``bilingual``),
+    ``1`` = Chinese and English both mentioned separately, ``0`` = no evidence.
+    """
+    blob = " ".join(str(t) for t in texts if t)
+    if not blob:
+        return 0
+    if BILINGUAL_TAG_RE.search(blob):
+        return 2
+    if CHINESE_TOKEN_RE.search(blob) and ENGLISH_TOKEN_RE.search(blob):
+        return 1
+    return 0
+
+
+def _assrt_lang_is_bilingual(desc: str, langlist: dict[str, Any] | None) -> bool:
+    """Detect ASSRT's 中英双语 flag from `lang.desc` + `lang.langlist`."""
+    langlist = langlist or {}
+    has_en = "英" in desc or bool(langlist.get("langeng"))
+    has_cn = any(k in desc for k in ("中", "简", "繁")) or bool(
+        langlist.get("langchs") or langlist.get("langcht")
+    )
+    if "双语" in desc or langlist.get("langdou"):
+        # langdou + langeng is how ASSRT tags 中英双语; guard against 韩双语 / 日双语
+        return has_en and (has_cn or bool(langlist.get("langdou") and langlist.get("langeng")))
+    return has_cn and has_en
+
+
+def _assrt_web_language_label(title: str) -> str:
+    """Derive a language label from an ASSRT web-search result title."""
+    low = title.lower()
+    if re.search(
+        r"双语|中英|英中|简英|繁英|chs\s*[&+]?\s*eng|eng\s*[&+]?\s*chs|engcht|chteng",
+        low,
+    ):
+        return "中英双语"
+    has_en = bool(re.search(r"\beng\b|english|英文|英字", low))
+    has_zh = bool(re.search(r"\bchs\b|\bcht\b|\bchi\b|chinese|中文|简体|繁体|中字", low))
+    if has_en and has_zh:
+        return "中英(未标注)"
+    if has_en:
+        return "英文"
+    if has_zh:
+        return "中文"
+    return "未知"
 
 
 def suggest_search_query(video_path: str | Path) -> str:
@@ -287,7 +363,10 @@ class SubtitleSearcher:
             if err_note:
                 err_notes.append(err_note)
 
-        if language != "all":
+        verification_notes: list[str] = []
+        if language == "bilingual":
+            results, verification_notes = self._refine_bilingual(results)
+        elif language != "all":
             results = self._filter_by_language(results, language)
 
         def _result_tier(item: SubtitleSearchResult) -> int:
@@ -297,12 +376,17 @@ class SubtitleSearcher:
                 return 2
             return 1
 
-        results.sort(key=_result_tier)
+        if language != "bilingual":
+            results.sort(key=_result_tier)
         notes = hit_notes if results and hit_notes else (hit_notes + err_notes)
+        notes = notes + verification_notes
         return results, notes
 
     @staticmethod
     def _filter_by_language(items: list[SubtitleSearchResult], language: str) -> list[SubtitleSearchResult]:
+        if language == "bilingual":
+            return [it for it in items if bilingual_metadata_score(it.title, it.language, it.release) >= 2]
+
         want_en = language == "en"
         filtered: list[SubtitleSearchResult] = []
         for item in items:
@@ -326,6 +410,142 @@ class SubtitleSearcher:
             return filtered
         # Keep hash-matched items with unknown language metadata rather than hiding exact matches
         return [it for it in items if "未知" in it.language or "unknown" in it.language.lower()]
+
+    # -------------------- Bilingual (中英双语) search & verification --------------------
+    def _refine_bilingual(
+        self, items: list[SubtitleSearchResult]
+    ) -> tuple[list[SubtitleSearchResult], list[str]]:
+        """Rank candidates, download the top few and keep only genuinely bilingual subtitles."""
+        if not items:
+            return [], []
+
+        scored: list[tuple[int, SubtitleSearchResult]] = []
+        for item in items:
+            if item.extra.get("bilingual") == "1":
+                score = 2
+            else:
+                score = bilingual_metadata_score(item.title, item.language, item.release)
+            if score:
+                item.extra["bilingual_hint"] = str(score)
+            scored.append((score, item))
+
+        scored.sort(
+            key=lambda pair: (
+                pair[0],
+                1 if "精确" in pair[1].release else 0,
+                1 if "文件名匹配" in pair[1].release else 0,
+                pair[1].downloads,
+            ),
+            reverse=True,
+        )
+
+        targets = [item for _score, item in scored[:BILINGUAL_VERIFY_LIMIT]]
+        verdicts: dict[int, float | None] = {}
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
+                future_map = {pool.submit(self._verify_bilingual, item): idx for idx, item in enumerate(targets)}
+                fail_streak = 0
+                for fut in as_completed(future_map):
+                    idx = future_map[fut]
+                    try:
+                        verdicts[idx] = fut.result()
+                        fail_streak = 0
+                    except (Exception, CancelledError):
+                        verdicts[idx] = None
+                        fail_streak += 1
+                        if fail_streak >= 4:  # Provider unreachable/flooded: stop burning time
+                            for queued in future_map:
+                                queued.cancel()
+
+        verified: list[SubtitleSearchResult] = []
+        pending: list[SubtitleSearchResult] = []
+        rejected = 0
+        for idx, (score, item) in enumerate(scored):
+            ratio = verdicts.get(idx) if idx < len(targets) else None
+            if ratio is None:
+                # Content could not be inspected (RAR, network, unknown format) - keep metadata hints
+                if score >= 1:
+                    pending.append(item)
+                continue
+            if ratio >= BILINGUAL_MIN_RATIO:
+                item.extra["bilingual_verified"] = f"{ratio:.0%}"
+                item.extra["bilingual_ratio"] = f"{ratio:.3f}"
+                verified.append(item)
+            else:
+                rejected += 1
+
+        verified.sort(key=lambda it: float(it.extra.get("bilingual_ratio", "0")), reverse=True)
+
+        if not verified and not pending:
+            if rejected:
+                return [], [f"未找到中英双语字幕（已排除 {rejected} 条纯中文/纯英文）"]
+            # Verification failed across the board; surface metadata hints instead of an empty list
+            fallback = [item for score, item in scored if score >= 1][:15]
+            notes = ["双语内容校验未完成（网络或压缩格式限制）"]
+            if fallback:
+                notes.append(f"返回 {len(fallback)} 条疑似双语（未校验）")
+            return fallback, notes
+
+        notes = [f"双语内容校验通过 {len(verified)} 条"]
+        if pending:
+            notes.append(f"{len(pending)} 条未能校验")
+        if rejected:
+            notes.append(f"已排除 {rejected} 条纯中文/纯英文")
+        return verified + pending, notes
+
+    def _verify_bilingual(self, item: SubtitleSearchResult) -> float | None:
+        """Download one candidate and return its bilingual cue ratio (None when unverifiable)."""
+        payload = self._fetch_subtitle_payload(item)
+        if payload is None:
+            return None
+        filename, raw = payload
+        try:
+            text = decode_subtitle_bytes(raw)
+        except Exception:
+            return None
+        ext = Path(filename).suffix.lower().lstrip(".")
+        fmt = ext if ext in {"srt", "ass", "ssa", "vtt", "sub"} else None
+        try:
+            cues = parse_subtitle_text(text, fmt=fmt)
+        except Exception:
+            try:
+                cues = parse_subtitle_text(text, fmt=None)
+            except Exception:
+                return None
+        if len(cues) < BILINGUAL_MIN_CUES:
+            return 0.0
+        return bilingual_cue_ratio(cues)
+
+    def _fetch_subtitle_payload(self, item: SubtitleSearchResult) -> tuple[str, bytes] | None:
+        """Resolve + download a candidate into memory for content inspection."""
+        url = self.resolve_download_url(item)
+        url_path = url.split("?", 1)[0].lower()
+        if url_path.endswith((".rar", ".7z")):
+            return None  # Cannot inspect archived subtitles in memory
+        resp = self._http().get(url, timeout=8.0)
+        if resp.status_code != 200 or not resp.content:
+            return None
+        content = resp.content
+        filename = _guess_filename_from_response(resp, url, item.title, item.fmt)
+
+        if content[:2] == b"\x1f\x8b" or filename.lower().endswith(".gz"):
+            try:
+                content = gzip.decompress(content)
+            except Exception:
+                return None
+            if filename.lower().endswith(".gz"):
+                filename = filename[:-3] or "subtitle.srt"
+
+        lower_name = filename.lower()
+        if content[:4] in (b"PK\x03\x04", b"PK\x05\x06") or lower_name.endswith(".zip"):
+            return _pick_subtitle_from_zip(content)
+        if lower_name.endswith((".rar", ".7z")) or content[:4] in (b"Rar!", b"7z\xbc\xaf"):
+            return None
+
+        head = content[:512].lstrip().lower()
+        if head.startswith((b"<!doctype html", b"<html", b"<head")):
+            return None
+        return filename, content
 
     def _search_xunlei_cid(self, video_path: Path) -> list[SubtitleSearchResult]:
         cid = compute_xunlei_cid(video_path)
@@ -381,7 +601,7 @@ class SubtitleSearcher:
         for pathinfo, release_label in candidates:
             out: list[SubtitleSearchResult] = []
             seen_links: set[str] = set()
-            for lang_param, lang_label in (("Eng", "English"), ("Chn", "中文/双语")):
+            for lang_param, lang_label in (("Eng", "English"), ("Chn", "中文")):
                 resp = self._http().post(
                     "https://www.shooter.cn/api/subapi.php",
                     data={
@@ -441,6 +661,9 @@ class SubtitleSearcher:
             url += "/sublanguageid-eng"
         elif language == "zh":
             url += "/sublanguageid-chi"
+        elif language == "bilingual":
+            # OpenSubtitles `zhe` = Chinese bilingual (中英双语)
+            url += "/sublanguageid-zhe"
         resp = self._http().get(url, headers=OS_LEGACY_HEADERS)
         if resp.status_code != 200:
             return []
@@ -457,6 +680,14 @@ class SubtitleSearcher:
             urls = [f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-eng"]
         elif language == "zh":
             urls = [
+                f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-chi",
+                f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-zht",
+            ]
+        elif language == "bilingual":
+            # `zhe` is the official bilingual tag; chi/zht are included because many
+            # bilingual releases are mis-tagged as plain Chinese and get content-verified later.
+            urls = [
+                f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-zhe",
                 f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-chi",
                 f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-zht",
             ]
@@ -519,10 +750,10 @@ class SubtitleSearcher:
             fmt = str(it.get("SubFormat", "srt")).strip().lower() or "srt"
             if not dl_link or fmt not in {"srt", "ass", "ssa", "vtt", "sub", "txt"}:
                 continue
-            title = str(it.get("SubFileName") or it.get("MovieReleaseName") or fallback_name).strip()
-            lang_name = str(it.get("LanguageName") or it.get("ISO639") or "en").strip()
+            title = html.unescape(str(it.get("SubFileName") or it.get("MovieReleaseName") or fallback_name)).strip()
+            lang_name = html.unescape(str(it.get("LanguageName") or it.get("ISO639") or "en")).strip()
             matched_by = str(it.get("MatchedBy") or "").strip()
-            rel = str(it.get("MovieReleaseName") or "").strip()
+            rel = html.unescape(str(it.get("MovieReleaseName") or "")).strip()
             try:
                 dl_cnt = int(it.get("SubDownloadsCnt") or 0)
             except (TypeError, ValueError):
@@ -535,6 +766,10 @@ class SubtitleSearcher:
                 release_note = f"↓{dl_cnt}"
             else:
                 release_note = rel
+            extra: dict[str, str] = {}
+            iso = str(it.get("ISO639", "")).lower()
+            if iso in ("ze", "zhe") or "bilingual" in lang_name.lower():
+                extra["bilingual"] = "1"
             out.append(
                 SubtitleSearchResult(
                     provider="OpenSubtitles",
@@ -545,6 +780,7 @@ class SubtitleSearcher:
                     downloads=dl_cnt,
                     rating=str(it.get("SubRating") or ""),
                     release=release_note,
+                    extra=extra,
                 )
             )
             if len(out) >= limit:
@@ -597,7 +833,7 @@ class SubtitleSearcher:
             lang_low = lang_name.lower()
             if language == "en" and "english" not in lang_low:
                 continue
-            if language == "zh" and "chinese" not in lang_low:
+            if language in ("zh", "bilingual") and "chinese" not in lang_low:
                 continue
 
             raw_title = re.sub(r"<span[^>]*>subtitle</span>", "", link_m.group(2), flags=re.IGNORECASE)
@@ -650,7 +886,10 @@ class SubtitleSearcher:
             clean_title = html.unescape(re.sub(r"\s+", " ", raw_title)).strip()
             if not clean_title:
                 continue
-            lang = "双语/英文" if any(k in clean_title.lower() for k in ("eng", "英", "双语")) else "中文/未知"
+            lang = _assrt_web_language_label(clean_title)
+            extra = {}
+            if bilingual_metadata_score(clean_title) >= 2:
+                extra["bilingual"] = "1"
             out.append(
                 SubtitleSearchResult(
                     provider="ASSRT(伪射手)",
@@ -658,6 +897,7 @@ class SubtitleSearcher:
                     language=lang,
                     fmt="zip/srt",
                     detail_id=urljoin(base_host, href),
+                    extra=extra,
                 )
             )
             if len(out) >= 20:
@@ -680,15 +920,21 @@ class SubtitleSearcher:
             sub_id = s.get("id")
             if not sub_id:
                 continue
+            lang_obj = s.get("lang") or {}
+            lang_desc = str(lang_obj.get("desc", "") or "")
+            langlist = lang_obj.get("langlist") or {}
+            extra: dict[str, str] = {"api_mode": "1"}
+            if _assrt_lang_is_bilingual(lang_desc, langlist):
+                extra["bilingual"] = "1"
             out.append(
                 SubtitleSearchResult(
                     provider="ASSRT API",
                     title=str(s.get("native_name") or s.get("videoname") or f"Subtitle #{sub_id}"),
-                    language=str(s.get("lang", {}).get("desc", "双语/未知")),
+                    language=lang_desc or "未知",
                     fmt=str(s.get("subtype", "srt")).lower(),
                     detail_id=str(sub_id),
                     release=str(s.get("release_site", "")),
-                    extra={"api_mode": "1"},
+                    extra=extra,
                 )
             )
         return out
@@ -702,6 +948,9 @@ class SubtitleSearcher:
             params["languages"] = "en"
         elif language == "zh":
             params["languages"] = "zh-cn,zh-tw"
+        elif language == "bilingual":
+            # `ze` = Chinese bilingual in the OpenSubtitles.com v1 API
+            params["languages"] = "ze"
         if video_path and Path(video_path).is_file():
             mhash, _ = compute_opensubtitles_hash(video_path)
             if mhash:
@@ -729,6 +978,7 @@ class SubtitleSearcher:
                     detail_id=str(file_id),
                     downloads=int(attrs.get("download_count", 0) or 0),
                     rating=str(attrs.get("ratings", "")),
+                    extra={"bilingual": "1"} if str(attrs.get("language", "")).lower() in ("ze", "zhe") else {},
                 )
             )
         return out
@@ -737,7 +987,8 @@ class SubtitleSearcher:
         params: dict[str, str] = {"api_key": self.subdl_api_key, "film_name": query}
         if language == "en":
             params["languages"] = "EN"
-        elif language == "zh":
+        elif language in ("zh", "bilingual"):
+            # SubDL has no bilingual tag; Chinese releases are content-verified later.
             params["languages"] = "ZH"
         resp = self._http().get("https://api.subdl.com/api/v1/subtitles", params=params)
         if resp.status_code != 200:
@@ -978,6 +1229,52 @@ class SubtitleSearcher:
                 if saved is not None:
                     extracted.append(saved)
             return extracted
+
+
+def _pick_subtitle_from_zip(raw_zip: bytes) -> tuple[str, bytes] | None:
+    """Select the most plausible subtitle inside a ZIP archive for content inspection."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+    except zipfile.BadZipFile:
+        return None
+
+    with zf:
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        has_idx = any(info.filename.replace("\\", "/").rsplit("/", 1)[-1].lower().endswith(".idx") for info in infos)
+        best: tuple[int, str, bytes] | None = None
+        for info in infos:
+            raw_name = info.filename
+            if (info.flag_bits & 0x800) == 0:
+                try:
+                    raw_name = info.filename.encode("cp437").decode("gb18030")
+                except Exception:
+                    pass
+            norm_path = raw_name.replace("\\", "/")
+            if norm_path.startswith("__MACOSX/") or "/__MACOSX/" in norm_path:
+                continue
+            inner_name = norm_path.rsplit("/", 1)[-1]
+            suffix = Path(inner_name).suffix.lower()
+            if suffix not in SUBTITLE_EXTENSIONS:
+                continue
+            if suffix == ".sub" and has_idx:
+                continue  # VobSub bitmap pair, not readable as text
+            try:
+                payload = zf.read(info.filename)
+            except Exception:
+                continue
+            if not payload or inner_name.startswith("._"):
+                continue
+
+            low = inner_name.lower()
+            score = 5 if suffix in {".srt", ".ass", ".ssa", ".vtt"} else 0
+            score += bilingual_metadata_score(inner_name) * 5
+            if any(tag in low for tag in ("eng", "english", ".en.", "_en")):
+                score += 2
+            if any(tag in low for tag in ("chs", "cht", "chi", "中", "简", "繁")):
+                score += 1
+            if best is None or score > best[0]:
+                best = (score, inner_name, payload)
+    return (best[1], best[2]) if best else None
 
 
 def _write_extracted_subtitle(

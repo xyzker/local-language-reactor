@@ -351,6 +351,52 @@ def test_subtitle_dialog_preserves_custom_query_on_refresh(tmp_path):
     app.processEvents()
 
 
+def test_subtitle_dialog_bilingual_mode_badges(tmp_path):
+    from PySide6.QtWidgets import QApplication
+
+    from local_language_reactor.config import AppSettings
+    from local_language_reactor.ui.subtitle_dialog import SubtitleStudioDialog
+
+    app = QApplication.instance() or QApplication([])
+    dlg = SubtitleStudioDialog(
+        settings=AppSettings(),
+        download_fallback_dir=tmp_path,
+        get_video_path=lambda: "",
+        get_video_time_ms=lambda: 0,
+        get_tracks=lambda: ([], -1),
+        get_cues=lambda: ([], []),
+    )
+    assert dlg._res_table.isColumnHidden(5)
+
+    dlg._lang_combo.setCurrentIndex(dlg._lang_combo.findData("bilingual"))
+    assert dlg._is_bilingual_mode()
+    assert not dlg._res_table.isColumnHidden(5)
+
+    verified = SubtitleSearchResult(
+        provider="ASSRT",
+        title="Movie.中英双语.srt",
+        language="双语",
+        fmt="srt",
+        extra={"bilingual_verified": "96%", "bilingual_hint": "2"},
+    )
+    hinted = SubtitleSearchResult(
+        provider="ASSRT",
+        title="Movie.中英双语.rar",
+        language="双语",
+        fmt="rar",
+        extra={"bilingual_hint": "2"},
+    )
+    dlg._search_lang = "bilingual"
+    dlg._on_search_finished(dlg._search_seq, [verified, hinted], ["双语内容校验通过 1 条"], "")
+
+    assert dlg._res_table.rowCount() == 2
+    assert dlg._res_table.item(0, 5).text() == "✅ 双语 96%"
+    assert dlg._res_table.item(1, 5).text() == "⏳ 未校验"
+    assert "内容校验通过 1 条" in dlg._search_status_lbl.text()
+    dlg.close()
+    app.processEvents()
+
+
 def _ebml_elem(elem_id: int, payload: bytes) -> bytes:
     id_len = (elem_id.bit_length() + 7) // 8
     id_bytes = elem_id.to_bytes(id_len, "big")
@@ -396,3 +442,218 @@ def test_extract_mkv_text_subtitles(tmp_path):
     assert tr.cues[0].end_ms == 3700
     assert tr.cues[0].text == "Hello MKV"
     assert tr.cues[0].secondary_text == "你好"
+
+
+def test_bilingual_metadata_score_and_strict_filter():
+    from local_language_reactor.subtitles.searcher import bilingual_metadata_score
+
+    assert bilingual_metadata_score("Movie.2005.中英双语.chs&eng.srt") == 2
+    assert bilingual_metadata_score("Movie 2005 Bilingual BluRay") == 2
+    assert bilingual_metadata_score("Chinese (bilingual)") == 2
+    assert bilingual_metadata_score("Movie.2005.简体&英文.ass") == 2
+    assert bilingual_metadata_score("Movie.2005.CHS-ENG.srt") == 2
+    assert bilingual_metadata_score("Movie.2005.English.srt", "English") == 0
+    assert bilingual_metadata_score("Movie.2005.chs.srt", "简体中文") == 0
+    assert bilingual_metadata_score("Movie.2005.英文字幕.srt") == 0
+    assert bilingual_metadata_score("Movie.2005.chs.srt", "English") == 1
+
+    items = [
+        SubtitleSearchResult(provider="P", title="Movie.中英双语.srt", language="中文"),
+        SubtitleSearchResult(provider="P", title="Movie.chs.srt", language="简体中文"),
+        SubtitleSearchResult(provider="P", title="Movie.eng.srt", language="English"),
+        SubtitleSearchResult(provider="P", title="Movie.srt", language="Chinese bilingual"),
+    ]
+    kept = SubtitleSearcher._filter_by_language(items, "bilingual")
+    assert [it.title for it in kept] == ["Movie.中英双语.srt", "Movie.srt"]
+
+
+def test_verify_bilingual_content_srt_and_zip(monkeypatch):
+    bilingual_srt = (
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there\n你好\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\nHow are you?\n你好吗？\n\n"
+        "3\n00:00:05,000 --> 00:00:06,000\nSee you soon\n回头见\n"
+    )
+    chinese_srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n2\n00:00:03,000 --> 00:00:04,000\n再见\n"
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Movie.chs.srt", chinese_srt)
+        zf.writestr("Movie.chs&eng.srt", bilingual_srt)
+    raw_zip = buf.getvalue()
+
+    def fake_get(url, **_kw):
+        if url.endswith("good.srt"):
+            return _MockResp(bilingual_srt.encode("utf-8"))
+        if url.endswith("bad.srt"):
+            return _MockResp(chinese_srt.encode("utf-8"))
+        if url.endswith("subs.zip"):
+            return _MockResp(raw_zip)
+        return _MockResp(b"Rar!\x00", headers={"content-disposition": 'filename="pack.rar"'})
+
+    searcher = SubtitleSearcher()
+    monkeypatch.setattr(searcher._client, "get", fake_get)
+
+    good = SubtitleSearchResult(
+        provider="T", title="Movie.中英双语.srt", language="中文", fmt="srt", download_url="https://x/good.srt"
+    )
+    bad = SubtitleSearchResult(
+        provider="T", title="Movie.chs.srt", language="简体中文", fmt="srt", download_url="https://x/bad.srt"
+    )
+    packed = SubtitleSearchResult(
+        provider="T", title="Movie.中英双语.zip", language="中文", fmt="zip", download_url="https://x/subs.zip"
+    )
+    assert searcher._verify_bilingual(good) == pytest.approx(1.0)
+    assert searcher._verify_bilingual(bad) == 0.0
+    assert searcher._verify_bilingual(packed) == pytest.approx(1.0)
+    searcher.close()
+
+
+def test_search_bilingual_verifies_and_keeps_metadata_hints(monkeypatch):
+    bilingual_srt = (
+        "1\n00:00:01,000 --> 00:00:02,000\nHello there\n你好\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\nHow are you?\n你好吗？\n\n"
+        "3\n00:00:05,000 --> 00:00:06,000\nSee you soon\n回头见\n"
+    )
+    chinese_srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n2\n00:00:03,000 --> 00:00:04,000\n再见\n"
+
+    good = SubtitleSearchResult(
+        provider="OpenSubtitles",
+        title="Movie.2005.中英双语.srt",
+        language="中文",
+        fmt="srt",
+        download_url="https://x/good.srt",
+    )
+    bad = SubtitleSearchResult(
+        provider="OpenSubtitles",
+        title="Movie.2005.chs.srt",
+        language="简体中文",
+        fmt="srt",
+        download_url="https://x/bad.srt",
+    )
+    hinted = SubtitleSearchResult(
+        provider="ASSRT(伪射手)",
+        title="Movie.2005.中英双语.rar",
+        language="双语",
+        fmt="rar",
+        download_url="https://x/pack.rar",
+    )
+
+    monkeypatch.setattr(SubtitleSearcher, "_search_opensubtitles_legacy", lambda self, q, lang: [bad, good])
+    monkeypatch.setattr(SubtitleSearcher, "_search_yts_subs", lambda self, q, lang: [])
+    monkeypatch.setattr(SubtitleSearcher, "_search_assrt_web", lambda self, q: [hinted])
+
+    def fake_get(url, **_kw):
+        if url.endswith("good.srt"):
+            return _MockResp(bilingual_srt.encode("utf-8"))
+        if url.endswith("bad.srt"):
+            return _MockResp(chinese_srt.encode("utf-8"))
+        return _MockResp(b"Rar!\x00", headers={"content-disposition": 'filename="pack.rar"'})
+
+    searcher = SubtitleSearcher()
+    monkeypatch.setattr(searcher._client, "get", fake_get)
+    results, notes = searcher.search("Movie 2005", language="bilingual")
+
+    assert [r.title for r in results] == ["Movie.2005.中英双语.srt", "Movie.2005.中英双语.rar"]
+    assert results[0].extra["bilingual_verified"] == "100%"
+    assert results[1].extra["bilingual_hint"] == "2"
+    assert "bilingual_verified" not in results[1].extra
+    assert any("双语内容校验通过 1 条" in n for n in notes)
+    assert any("已排除 1 条纯中文" in n for n in notes)
+    searcher.close()
+
+
+def test_provider_bilingual_language_codes(monkeypatch):
+    requested_legacy: list[str] = []
+
+    legacy = SubtitleSearcher()
+    monkeypatch.setattr(legacy._client, "get", lambda url, **_kw: (requested_legacy.append(url) or _MockResp(b"[]")))
+    assert legacy._search_opensubtitles_legacy("Batman Begins", "bilingual") == []
+    assert any("sublanguageid-zhe" in u for u in requested_legacy)
+    legacy.close()
+
+    seen_params: dict = {}
+
+    def fake_v1_get(_url, params=None, headers=None, **_kw):
+        seen_params.update(params or {})
+        return _MockResp(b'{"data": []}')
+
+    api = SubtitleSearcher(opensubtitles_api_key="key")
+    monkeypatch.setattr(api._client, "get", fake_v1_get)
+    api._search_opensubtitles("Batman Begins", None, "bilingual")
+    assert seen_params.get("languages") == "ze"
+    api.close()
+
+
+def test_assrt_api_bilingual_flag(monkeypatch):
+    payload = {
+        "status": 0,
+        "sub": {
+            "subs": [
+                {
+                    "id": 1,
+                    "native_name": "Movie A",
+                    "videoname": "Movie.A",
+                    "subtype": "srt",
+                    "lang": {"desc": "简 英 双语", "langlist": {"langdou": True, "langeng": True, "langchs": True}},
+                },
+                {
+                    "id": 2,
+                    "native_name": "Movie B",
+                    "videoname": "Movie.B",
+                    "subtype": "srt",
+                    "lang": {"desc": "韩 双语", "langlist": {"langdou": True, "langkor": True}},
+                },
+                {
+                    "id": 3,
+                    "native_name": "Movie C",
+                    "videoname": "Movie.C",
+                    "subtype": "srt",
+                    "lang": {"desc": "简体", "langlist": {"langchs": True}},
+                },
+            ]
+        },
+    }
+    searcher = SubtitleSearcher(assrt_token="token")
+    monkeypatch.setattr(searcher._client, "get", lambda _url, **_kw: _MockResp(json.dumps(payload).encode("utf-8")))
+    items = searcher._search_assrt_api("Movie")
+    assert items[0].extra.get("bilingual") == "1"
+    assert "bilingual" not in items[1].extra
+    assert "bilingual" not in items[2].extra
+    searcher.close()
+
+
+def test_search_bilingual_drops_hinted_items_whose_content_is_not_bilingual(monkeypatch):
+    chinese_srt = "1\n00:00:01,000 --> 00:00:02,000\n你好\n\n2\n00:00:03,000 --> 00:00:04,000\n再见\n"
+
+    monkeypatch.setattr(SubtitleSearcher, "_search_opensubtitles_legacy", lambda self, q, lang: [])
+    monkeypatch.setattr(SubtitleSearcher, "_search_yts_subs", lambda self, q, lang: [])
+    item = SubtitleSearchResult(
+        provider="ASSRT(伪射手)",
+        title="Movie.2005.中英双语.srt",
+        language="双语",
+        fmt="srt",
+        download_url="https://x/labeled.srt",
+    )
+    monkeypatch.setattr(SubtitleSearcher, "_search_assrt_web", lambda self, q: [item])
+
+    searcher = SubtitleSearcher()
+    monkeypatch.setattr(
+        searcher._client, "get", lambda _url, **_kw: _MockResp(chinese_srt.encode("utf-8"))
+    )
+    results, notes = searcher.search("Movie 2005", language="bilingual")
+    assert results == []
+    assert any("未找到中英双语字幕" in n for n in notes)
+    assert any("已排除 1 条" in n for n in notes)
+    searcher.close()
+
+
+def test_assrt_web_language_label():
+    from local_language_reactor.subtitles.searcher import _assrt_web_language_label
+
+    assert _assrt_web_language_label("Inception.2010.720p.chs&eng") == "中英双语"
+    assert _assrt_web_language_label("Inception.2010.engcht") == "中英双语"
+    assert _assrt_web_language_label("Inception.2010.双语字幕") == "中英双语"
+    assert _assrt_web_language_label("Inception.2010.简体") == "中文"
+    assert _assrt_web_language_label("Inception.2010.eng") == "英文"
+    assert _assrt_web_language_label("Inception.2010.chs.eng") == "中英(未标注)"
+    assert _assrt_web_language_label("Inception.2010") == "未知"

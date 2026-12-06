@@ -47,6 +47,14 @@ from local_language_reactor.subtitles.searcher import SubtitleSearcher, suggest_
 class SubtitleStudioDialog(QDialog):
     """Unified dialog for searching, downloading, loading, and calibrating subtitles."""
 
+    SEARCH_HINT = (
+        "支持：OpenSubtitles(免Key) + 迅雷/射手指纹 + YTS-Subs + ASSRT，"
+        "在设置中填 Key 可解锁 OpenSubtitles v1 / SubDL"
+    )
+    BILINGUAL_HINT = (
+        "中英双语模式：只保留同一条字幕中同时含英文与中文的条目。"
+        "搜索会下载排名前 10 的候选并逐句校验内容（约 5-30 秒，取决于网络），纯中文/纯英文将被排除。"
+    )
     _search_finished = Signal(int, list, list, str)  # seq, results, notes, error
     _download_finished = Signal(list, str)  # downloaded_paths, error
 
@@ -82,6 +90,7 @@ class SubtitleStudioDialog(QDialog):
         self._search_results: list[SubtitleSearchResult] = []
         self._last_video_path: str = ""
         self._search_seq: int = 0
+        self._search_lang: str = "all"
         self._orig_cues: list[SubtitleCue] = []
         self._work_cues: list[SubtitleCue] = []
         self._anchor1: tuple[int, int] | None = None  # (cue_idx, target_video_ms)
@@ -148,6 +157,8 @@ class SubtitleStudioDialog(QDialog):
         self._lang_combo.addItem("全部语言", "all")
         self._lang_combo.addItem("英文 (EN)", "en")
         self._lang_combo.addItem("中文 / 双语", "zh")
+        self._lang_combo.addItem("中英双语 (已验证)", "bilingual")
+        self._lang_combo.currentIndexChanged.connect(self._on_lang_changed)
 
         self._btn_search = QPushButton("搜索字幕")
         self._btn_search.setObjectName("primaryBtn")
@@ -158,13 +169,13 @@ class SubtitleStudioDialog(QDialog):
         bar.addWidget(self._btn_search)
         lay.addLayout(bar)
 
-        self._search_status_lbl = QLabel("支持：OpenSubtitles(免Key) + 迅雷/射手指纹 + YTS-Subs + ASSRT，在设置中填 Key 可解锁 OpenSubtitles v1 / SubDL")
+        self._search_status_lbl = QLabel(self.SEARCH_HINT)
         self._search_status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11.5px;")
         self._search_status_lbl.setWordWrap(True)
         lay.addWidget(self._search_status_lbl)
 
-        self._res_table = QTableWidget(0, 5)
-        self._res_table.setHorizontalHeaderLabels(["来源", "字幕名称", "语言", "格式", "匹配/说明"])
+        self._res_table = QTableWidget(0, 6)
+        self._res_table.setHorizontalHeaderLabels(["来源", "字幕名称", "语言", "格式", "匹配/说明", "双语校验"])
         self._res_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._res_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._res_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -175,6 +186,8 @@ class SubtitleStudioDialog(QDialog):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self._res_table.setColumnHidden(5, True)
         self._res_table.doubleClicked.connect(lambda _idx: self._download_selected())
         lay.addWidget(self._res_table, 1)
 
@@ -198,9 +211,13 @@ class SubtitleStudioDialog(QDialog):
             QMessageBox.information(self, "提示", "请先输入影片关键词，或先打开本地视频文件。")
             return
         lang = str(self._lang_combo.currentData() or "all")
+        self._search_lang = lang
         self._btn_search.setEnabled(False)
         self._btn_search.setText("搜索中...")
-        self._search_status_lbl.setText("正在并发检索指纹库与字幕站，请稍候...")
+        if lang == "bilingual":
+            self._search_status_lbl.setText("正在检索并下载校验候选字幕，纯中文/纯英文会被自动排除，请稍候...")
+        else:
+            self._search_status_lbl.setText("正在并发检索指纹库与字幕站，请稍候...")
 
         searcher = SubtitleSearcher(
             opensubtitles_api_key=self._settings.opensubtitles_api_key,
@@ -222,12 +239,24 @@ class SubtitleStudioDialog(QDialog):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_lang_changed(self) -> None:
+        is_bilingual = self._is_bilingual_mode()
+        table = getattr(self, "_res_table", None)
+        if table is not None:
+            table.setColumnHidden(5, not is_bilingual)
+        self._search_status_lbl.setText(self.BILINGUAL_HINT if is_bilingual else self.SEARCH_HINT)
+
+    def _is_bilingual_mode(self) -> bool:
+        return str(self._lang_combo.currentData() or "all") == "bilingual"
+
     def _on_search_finished(self, seq: int, results: list, notes: list, error: str) -> None:
         if seq != self._search_seq:
             return
         self._btn_search.setEnabled(True)
         self._btn_search.setText("搜索字幕")
         self._search_results = results
+        bilingual_mode = self._search_lang == "bilingual"
+        self._res_table.setColumnHidden(5, not (bilingual_mode or self._is_bilingual_mode()))
 
         self._res_table.setRowCount(0)
         for item in results:
@@ -235,19 +264,47 @@ class SubtitleStudioDialog(QDialog):
             self._res_table.insertRow(row)
             self._res_table.setItem(row, 0, QTableWidgetItem(item.provider))
             self._res_table.setItem(row, 1, QTableWidgetItem(item.title))
-            self._res_table.setItem(row, 2, QTableWidgetItem(item.language))
+            lang_item = QTableWidgetItem(item.language)
+            lang_item.setToolTip(item.language)
+            self._res_table.setItem(row, 2, lang_item)
             self._res_table.setItem(row, 3, QTableWidgetItem(item.fmt.upper()))
             note = item.release or (f"★ {item.rating}" if item.rating else "")
             self._res_table.setItem(row, 4, QTableWidgetItem(note))
+            badge = ""
+            tooltip = ""
+            if item.extra.get("bilingual_verified"):
+                badge = f"✅ 双语 {item.extra['bilingual_verified']}"
+                tooltip = "已下载并逐句校验：句中同时含英文与中文"
+            elif item.extra.get("bilingual_hint"):
+                badge = "⏳ 未校验"
+                tooltip = "标题/语言标记疑似双语，但内容尚未校验"
+            badge_item = QTableWidgetItem(badge)
+            badge_item.setToolTip(tooltip)
+            self._res_table.setItem(row, 5, badge_item)
 
         if error:
             self._search_status_lbl.setText(f"搜索出错: {error}")
         elif not results:
             detail = "；".join(notes) if notes else "无匹配结果"
-            self._search_status_lbl.setText(f"未搜到匹配字幕（{detail}）。建议尝试精简英文片名或切换“全部语言”。")
+            if bilingual_mode:
+                self._search_status_lbl.setText(
+                    f"未搜到可确认的中英双语字幕（{detail}）。可尝试精简片名、填写 ASSRT Token，"
+                    "或切换「全部语言」后手动挑选。"
+                )
+            else:
+                self._search_status_lbl.setText(
+                    f"未搜到匹配字幕（{detail}）。建议尝试精简英文片名或切换“全部语言”。"
+                )
         else:
             suffix = f"（{' · '.join(notes)}）" if notes else ""
-            self._search_status_lbl.setText(f"找到 {len(results)} 条字幕{suffix}，双击或点击「下载并加载」。")
+            if bilingual_mode:
+                verified_n = sum(1 for it in results if it.extra.get("bilingual_verified"))
+                self._search_status_lbl.setText(
+                    f"找到 {len(results)} 条中英双语字幕，其中内容校验通过 {verified_n} 条{suffix}，"
+                    "双击或点击「下载并加载」。"
+                )
+            else:
+                self._search_status_lbl.setText(f"找到 {len(results)} 条字幕{suffix}，双击或点击「下载并加载」。")
 
     def _download_selected(self) -> None:
         row = self._res_table.currentRow()

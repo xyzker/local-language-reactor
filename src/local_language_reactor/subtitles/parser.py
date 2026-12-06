@@ -73,6 +73,22 @@ def split_bilingual_lines(cleaned: str) -> tuple[str, str]:
     return " ".join(lines), ""
 
 
+def cue_is_bilingual(cue: SubtitleCue) -> bool:
+    """Return True when one cue carries both Chinese and English text."""
+    text = cue.text or ""
+    secondary = cue.secondary_text or ""
+    if secondary and CJK_RE.search(secondary) and LATIN_RE.search(text):
+        return True
+    return bool(CJK_RE.search(text) and LATIN_RE.search(text))
+
+
+def bilingual_cue_ratio(cues: list[SubtitleCue]) -> float:
+    """Fraction of cues that pair an English line with a Chinese line (0.0-1.0)."""
+    if not cues:
+        return 0.0
+    return sum(1 for cue in cues if cue_is_bilingual(cue)) / len(cues)
+
+
 def parse_subtitle_text(content: str, fmt: str | None = None) -> list[SubtitleCue]:
     """Parse subtitle file content (.srt/.ass/.vtt/etc.) into ordered SubtitleCue list."""
     cleaned_content = content.lstrip("\ufeff")
