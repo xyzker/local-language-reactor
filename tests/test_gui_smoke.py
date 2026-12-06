@@ -342,3 +342,41 @@ def test_hover_toolbar_never_moves_subtitle_card():
 
     overlay.deleteLater()
     parent.close()
+
+
+def test_pending_translation_hides_cn_line():
+    """While a line translation is in flight no placeholder text is shown (no subtitle jumping)."""
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_UseDesktopOpenGL)
+    app = QApplication.instance() or QApplication([])
+
+    parent = QWidget()
+    parent.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    parent.resize(1280, 720)
+    parent.show()
+
+    overlay = SubtitleOverlay(parent)
+    overlay.apply_settings("Segoe UI", 26, True, True, True, None)
+    overlay.set_subtitle("This line has no translation yet.", "")
+    QApplication.processEvents()
+
+    assert overlay.isVisible() is True
+    assert overlay._cn_lbl.isVisible() is False
+    assert overlay._cn_lbl.text() == ""
+    assert "翻译中" not in overlay._cn_lbl.text()
+
+    en_only_h = overlay._box.height()
+
+    # Once the translation arrives the Chinese line appears below the English one.
+    overlay.set_subtitle("This line has no translation yet.", "这句还没有翻译。")
+    QApplication.processEvents()
+    assert overlay._cn_lbl.isVisible() is True
+    assert overlay._cn_lbl.text() == "这句还没有翻译。"
+    assert overlay._box.height() > en_only_h
+
+    # Leaving the cue hides the card again and clears the Chinese line state.
+    overlay.set_subtitle("", "")
+    QApplication.processEvents()
+    assert overlay.isVisible() is False
+
+    overlay.deleteLater()
+    parent.close()

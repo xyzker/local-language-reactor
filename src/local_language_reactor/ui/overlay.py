@@ -407,7 +407,13 @@ class SubtitleOverlay(QFrame):
                 pass
             self._active_word_widget = None
 
-    def set_subtitle(self, en_text: str, cn_text: str = "", pending: bool = True) -> None:
+    def set_subtitle(self, en_text: str, cn_text: str = "") -> None:
+        """Render one cue.
+
+        The Chinese line is only shown once a translation is actually available: while a
+        translation is still in flight the row stays hidden instead of showing a placeholder
+        such as "翻译中...", which made the card grow/shrink and the subtitle visibly jump.
+        """
         if not en_text:
             self._current_en_text = None
             self.hide()
@@ -419,9 +425,6 @@ class SubtitleOverlay(QFrame):
 
         if self._show_cn and cn_text:
             self._cn_lbl.setText(cn_text)
-            self._cn_lbl.show()
-        elif self._show_cn and pending:
-            self._cn_lbl.setText("翻译中...")
             self._cn_lbl.show()
         else:
             self._cn_lbl.hide()

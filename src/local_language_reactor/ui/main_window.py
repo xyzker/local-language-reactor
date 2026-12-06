@@ -1438,14 +1438,14 @@ class MainWindow(QMainWindow):
                             nxt = self._cues[idx + k]
                             if not nxt.secondary_text and nxt.text not in self._line_translations:
                                 self._request_line_translation(nxt.text)
-                self._overlay.set_subtitle(cue.text, cn, pending=cue.text in self._pending_line_tx)
+                self._overlay.set_subtitle(cue.text, cn)
             else:
                 self._overlay.set_subtitle("", "")
         elif self._mpv_sub_fallback:
             cn = self._line_translations.get(self._mpv_sub_fallback, "")
             if self.settings.show_line_translation and not cn:
                 self._request_line_translation(self._mpv_sub_fallback)
-            self._overlay.set_subtitle(self._mpv_sub_fallback, cn, pending=self._mpv_sub_fallback in self._pending_line_tx)
+            self._overlay.set_subtitle(self._mpv_sub_fallback, cn)
         else:
             self._overlay.set_subtitle("", "")
 
