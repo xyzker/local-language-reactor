@@ -239,6 +239,16 @@ def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):
     assert not win._sidebar.isVisible()
     assert win._btn_sidebar.text() == "◫ 侧边栏: 关"
 
+    # Fullscreen top bar shows the wall clock just left of the minimize button
+    win._show_fullscreen_top_bar()
+    QApplication.processEvents()
+    assert win._fs_top_bar.isVisible()
+    clock_text = win._fs_top_clock.text()
+    assert len(clock_text) == 5 and clock_text[2] == ":" and clock_text.replace(":", "").isdigit()
+    assert win._fs_clock_timer.isActive()
+    top_lay = win._fs_top_bar.layout()
+    assert top_lay.indexOf(win._fs_top_clock) < top_lay.indexOf(win._fs_top_minimize)
+
     t_fs = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
     assert win.eventFilter(win, t_fs) is True
     QApplication.processEvents()
@@ -250,6 +260,7 @@ def test_sidebar_toggle_button_and_shortcut(tmp_path, monkeypatch):
     QApplication.processEvents()
     assert win._is_fullscreen is False
     assert win._sidebar.isVisible()
+    assert not win._fs_clock_timer.isActive()
 
     QTimer.singleShot(50, app.quit)
     app.exec()

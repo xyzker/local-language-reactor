@@ -496,6 +496,10 @@ class MainWindow(QMainWindow):
         self._fs_top_hide_timer.setSingleShot(True)
         self._fs_top_hide_timer.timeout.connect(self._on_fs_top_hide_timeout)
 
+        self._fs_clock_timer = QTimer(self)
+        self._fs_clock_timer.setInterval(1000)
+        self._fs_clock_timer.timeout.connect(self._update_fs_clock)
+
         self._build_ui()
         self._build_menu()
         self._connect_signals()
@@ -680,6 +684,7 @@ class MainWindow(QMainWindow):
             "QFrame#fsTopBar { background-color: rgba(16, 21, 34, 0.9); "
             "border-bottom: 1px solid rgba(148, 163, 184, 0.24); }"
             "QLabel#fsTopTitle { color: #e2e8f0; font-size: 13px; font-weight: 600; background: transparent; }"
+            "QLabel#fsTopClock { color: #cbd5e1; font-size: 13px; font-weight: 500; background: transparent; }"
             "QPushButton#fsTopWinBtn { background: transparent; border: none; border-radius: 0; "
             "color: #e2e8f0; font-size: 13px; padding: 0; }"
             "QPushButton#fsTopWinBtn:hover { background-color: rgba(148, 163, 184, 0.24); color: #ffffff; }"
@@ -697,6 +702,14 @@ class MainWindow(QMainWindow):
         self._fs_top_title.setObjectName("fsTopTitle")
         self._fs_top_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(self._fs_top_title, 1)
+
+        self._fs_top_clock = QLabel("--:--", bar)
+        self._fs_top_clock.setObjectName("fsTopClock")
+        self._fs_top_clock.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._fs_top_clock.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._fs_top_clock.setToolTip("当前时间")
+        lay.addWidget(self._fs_top_clock)
+        lay.addSpacing(12)
 
         self._fs_top_minimize = self._make_fs_top_button("—", "最小化")
         self._fs_top_minimize.clicked.connect(self._minimize_from_fullscreen)
@@ -719,6 +732,12 @@ class MainWindow(QMainWindow):
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tooltip)
         return btn
+
+    def _update_fs_clock(self) -> None:
+        """Keep the fullscreen top-bar clock in sync with the current wall-clock time."""
+        text = time.strftime("%H:%M")
+        if self._fs_top_clock.text() != text:
+            self._fs_top_clock.setText(text)
 
     def _minimize_from_fullscreen(self) -> None:
         self._fs_top_hide_timer.stop()
@@ -2054,9 +2073,11 @@ class MainWindow(QMainWindow):
         if not self._fs_top_bar.isVisible():
             self._fs_top_bar.show()
         self._position_fullscreen_top_bar()
+        self._update_fs_clock()
         title = self.windowTitle()
         buttons_w = self._fs_top_minimize.width() + self._fs_top_restore.width() + self._fs_top_close.width()
-        avail_w = max(0, self._fs_top_bar.width() - buttons_w - 28)
+        clock_w = self._fs_top_clock.sizeHint().width() + 12
+        avail_w = max(0, self._fs_top_bar.width() - buttons_w - clock_w - 28)
         self._fs_top_title.setText(self._fs_top_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, avail_w))
         self._fs_top_title.setToolTip(title)
         self._fs_top_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
@@ -2276,11 +2297,14 @@ class MainWindow(QMainWindow):
             self._position_fullscreen_top_bar()
             self._reset_fs_ctrl_hide_timer()
             self._reset_fs_cursor_hide_timer()
+            self._update_fs_clock()
+            self._fs_clock_timer.start()
         else:
             self._is_fullscreen = False
             self._fs_ctrl_hide_timer.stop()
             self._fs_cursor_hide_timer.stop()
             self._fs_top_hide_timer.stop()
+            self._fs_clock_timer.stop()
             self._fs_top_bar.hide()
             self._set_fullscreen_cursor_hidden(False)
             self._last_fs_mouse_global_pos = None
