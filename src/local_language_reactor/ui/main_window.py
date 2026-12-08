@@ -1641,13 +1641,22 @@ class MainWindow(QMainWindow):
             self._sync_subtitle()
 
     # -------------------- Hover / Click Word Lookup & Tooltip --------------------
+    def _phrase_card_covers(self, global_rect: QRect) -> bool:
+        """Whether a hover rect belongs to the words of the phrase card on screen."""
+        if not self._tooltip_visible or not self._tooltip.current_is_phrase():
+            return False
+        if global_rect.isNull() or self._tooltip_anchor_rect.isNull():
+            return False
+        return self._tooltip_anchor_rect.adjusted(-4, -4, 4, 4).contains(global_rect)
+
     def _on_word_hovered(self, word: str, display_word: str, context: str, global_rect: QRect) -> None:
         if not self.settings.enabled or self.settings.trigger_mode == "click":
             return
-        # A pinned phrase card must survive the hover that follows the release: the
-        # pointer is still sitting on one of the selected words, and its hover lookup
-        # used to replace the phrase card ~135 ms after it appeared.
-        if self._tooltip_visible and self._tooltip_pinned and self._tooltip.current_is_phrase():
+        # A phrase card must survive the hover that follows the release: the pointer is
+        # still sitting on one of the selected words, and its hover lookup used to replace
+        # the phrase card ~135 ms after it appeared. Hovering any *other* word behaves
+        # like a normal word hover and replaces the card.
+        if self._phrase_card_covers(global_rect):
             self._hover_intent_timer.stop()
             self._hide_tooltip_timer.stop()
             return
@@ -1659,11 +1668,11 @@ class MainWindow(QMainWindow):
         self._hover_intent_timer.start(135)
 
     def _fire_hover_lookup(self) -> None:
-        if self._tooltip_visible and self._tooltip_pinned and self._tooltip.current_is_phrase():
-            return
         if not self._hover_word_args:
             return
         word, display_word, context, global_rect = self._hover_word_args
+        if self._phrase_card_covers(global_rect):
+            return
         self._show_word_tooltip(
             word,
             display_word,
@@ -1715,7 +1724,12 @@ class MainWindow(QMainWindow):
         self._show_phrase_tooltip(phrase, context, global_rect)
 
     def _show_phrase_tooltip(self, phrase: str, context: str, anchor_global_rect: QRect) -> None:
-        """Show a pinned, auto-pronounced card for a selected multi-word phrase."""
+        """Show an auto-pronounced card for a selected multi-word phrase.
+
+        The card is not pinned: it dismisses as soon as the pointer leaves the selected
+        words and the card, exactly like a hovered single-word card. Only hovers on the
+        selected words themselves are ignored (see `_phrase_card_covers`).
+        """
         self._hide_tooltip_timer.stop()
 
         if self._video_path and not self._video_widget.is_paused():
@@ -1729,7 +1743,7 @@ class MainWindow(QMainWindow):
 
         display_phrase = str(phrase or "").strip()
         self._tooltip_visible = True
-        self._tooltip_pinned = True
+        self._tooltip_pinned = False
         self._tooltip_dismissed_on_press = False
         self._tooltip_dismissed_was_auto_paused = False
         self._current_lookup_context = context
@@ -1743,7 +1757,7 @@ class MainWindow(QMainWindow):
             display_phrase,
             self.settings.accent,
             is_saved,
-            pinned=True,
+            pinned=False,
             is_phrase=True,
         )
         self._tooltip.position_near_global_rect(anchor_global_rect)

@@ -547,7 +547,7 @@ def test_multi_word_phrase_selection_lookup_and_sidebar(tmp_path, monkeypatch):
 
     assert spoken == ["A little bit"]
     assert win._tooltip_visible is True
-    assert win._tooltip_pinned is True
+    assert win._tooltip_pinned is False
     assert win._tooltip.current_word() == "A little bit"
     assert win._tooltip.current_entry() is phrase_entry
     assert win._tooltip._is_phrase is True
@@ -558,8 +558,14 @@ def test_multi_word_phrase_selection_lookup_and_sidebar(tmp_path, monkeypatch):
     assert "a little bit" in win.saved_words
     assert any(v["word"] == "a little bit" for v in win.vocab_list)
 
-    win._hide_tooltip(resume=False)
-    QApplication.processEvents()
+    # A phrase card dismisses like a hovered word card: once the pointer leaves the
+    # selected words the hover-hide timer closes the card and clears the highlight.
+    win._on_word_left()
+    end = time.monotonic() + 0.4
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert win._tooltip_visible is False
     assert not overlay._phrase_selected_widgets
 
     # Sidebar drag selection produces the same phrase signal and tooltip path.
@@ -584,7 +590,51 @@ def test_multi_word_phrase_selection_lookup_and_sidebar(tmp_path, monkeypatch):
 
     assert captured == ["A little bit"]
     assert win._tooltip_visible is True
+    assert win._tooltip_pinned is False
     assert win._tooltip.current_word() == "A little bit"
+
+    def global_box_rect(box_pos: int) -> QRect:
+        wb = layout.word_boxes[word_indices[box_pos]]
+        return QRect(
+            view.viewport().mapToGlobal(row_rect.topLeft() + wb.rect.topLeft()),
+            wb.rect.size(),
+        )
+
+    # Hovering one of the selected words (the pointer rests there after the release)
+    # keeps the phrase card instead of flipping it to a single-word lookup.
+    inside = layout.word_boxes[word_indices[1]]
+    win._on_word_hovered(inside.normalized, inside.text, win._tooltip.current_word(), global_box_rect(1))
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert win._tooltip_visible is True
+    assert win._tooltip.current_is_phrase() is True
+
+    # A hover on a word outside the phrase takes over, just like with single words.
+    monkeypatch.setattr(
+        win.dict_service,
+        "lookup_word",
+        lambda text, accent="us": WordEntry(word=text, chinese_summary="单词释义", source="local"),
+    )
+    outside = layout.word_boxes[word_indices[4]]
+    win._on_word_hovered(outside.normalized, outside.text, win._tooltip.current_word(), global_box_rect(4))
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert win._tooltip_visible is True
+    assert win._tooltip.current_is_phrase() is False
+    assert win._tooltip.current_word() == outside.normalized
+
+    # The card dismisses once the pointer leaves, exactly like a hovered word card.
+    win._on_word_left()
+    end = time.monotonic() + 0.4
+    while time.monotonic() < end:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert win._tooltip_visible is False
+    assert view._delegate._selection_range is None
 
     win.close()
 

@@ -432,7 +432,7 @@ class DictionaryTooltip(QFrame):
                 "phrase": "短语翻译",
             }
             if self._is_phrase:
-                state_hint = "已选中短语 · Esc 关闭"
+                state_hint = "移开自动关闭"
             else:
                 state_hint = "已固定 · Esc 关闭" if self._is_pinned else "点击单词可固定卡片"
             src_label = src_map.get(self._entry.source, "词典")
