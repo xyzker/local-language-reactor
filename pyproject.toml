@@ -1,7 +1,7 @@
 [project]
 name = "local-language-reactor"
-version = "1.0.0"
-description = "Local Windows video player with Language Reactor-style interactive English subtitles, word lookup, A/S/D cue navigation, and subtitle search/download/calibration"
+version = "1.1.0"
+description = "Local Windows video player with Language Reactor-style interactive English subtitles, word/phrase lookup and pronunciation, A/S/D cue navigation, and subtitle search/download/calibration"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [

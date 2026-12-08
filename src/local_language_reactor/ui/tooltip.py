@@ -47,6 +47,7 @@ class DictionaryTooltip(QFrame):
         self._accent = "us"
         self._is_saved = False
         self._is_pinned = False
+        self._is_phrase = False
 
         self.setStyleSheet("""
             QFrame#dictTooltip {
@@ -58,6 +59,9 @@ class DictionaryTooltip(QFrame):
                 font-size: 21px;
                 font-weight: 700;
                 color: #ffffff;
+            }
+            QLabel#ttWord[phrase="true"] {
+                font-size: 16.5px;
             }
             QLabel#ttLemma {
                 font-size: 11px;
@@ -181,6 +185,9 @@ class DictionaryTooltip(QFrame):
         header_row.setSpacing(8)
         self._word_lbl = QLabel()
         self._word_lbl.setObjectName("ttWord")
+        self._word_lbl.setWordWrap(True)
+        self._word_lbl.setMaximumWidth(CARD_WIDTH - 110)
+        self._word_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._lemma_lbl = QLabel()
         self._lemma_lbl.setObjectName("ttLemma")
         self._lemma_lbl.hide()
@@ -269,6 +276,9 @@ class DictionaryTooltip(QFrame):
     def current_entry(self) -> WordEntry | None:
         return self._entry
 
+    def current_is_phrase(self) -> bool:
+        return self._is_phrase
+
     def set_saved(self, saved: bool) -> None:
         self._is_saved = saved
         self._save_btn.setText("★" if saved else "☆")
@@ -284,12 +294,14 @@ class DictionaryTooltip(QFrame):
         accent: str,
         is_saved: bool,
         pinned: bool = False,
+        is_phrase: bool = False,
     ) -> None:
         self._word = word
         self._display_word = display_word or word
         self._entry = None
         self._accent = accent
         self._is_pinned = pinned
+        self._is_phrase = is_phrase
         self.set_saved(is_saved)
         self._render(loading=True)
 
@@ -306,6 +318,7 @@ class DictionaryTooltip(QFrame):
         self._entry = entry
         self._accent = accent
         self._is_pinned = pinned
+        self._is_phrase = bool(entry.is_phrase)
         self.set_saved(is_saved)
         self._render(loading=False)
 
@@ -409,18 +422,25 @@ class DictionaryTooltip(QFrame):
 
     def _update_footer_labels(self) -> None:
         if self._entry is None:
-            self._source_lbl.setText("词典查询中...")
+            self._source_lbl.setText("短语查询中..." if self._is_phrase else "词典查询中...")
         else:
             src_map = {
                 "online": "在线词典",
                 "local": "离线核心词库",
                 "cache": "本地缓存",
                 "fallback": "基础释义",
+                "phrase": "短语翻译",
             }
-            state_hint = "已固定 · Esc 关闭" if self._is_pinned else "点击单词可固定卡片"
+            if self._is_phrase:
+                state_hint = "已选中短语 · Esc 关闭"
+            else:
+                state_hint = "已固定 · Esc 关闭" if self._is_pinned else "点击单词可固定卡片"
             src_label = src_map.get(self._entry.source, "词典")
             self._source_lbl.setText(f"{src_label} · {state_hint}")
-        self._hint_lbl.setText("已收藏 · 按 R 移出" if self._is_saved else "按 R 加入生词本")
+        if self._is_saved:
+            self._hint_lbl.setText("已收藏 · 按 R 移出")
+        else:
+            self._hint_lbl.setText("按 R 收藏短语" if self._is_phrase else "按 R 加入生词本")
 
     @staticmethod
     def _configure_wrapped_label(lbl: QLabel, max_w: int, rich_text: str = "") -> None:
@@ -440,21 +460,49 @@ class DictionaryTooltip(QFrame):
         lbl.setMaximumHeight(h)
         lbl.show()
 
+    def _configure_header_word(self) -> None:
+        """Keep a long selected phrase wrapped inside the fixed-width header row."""
+        self._word_lbl.ensurePolished()
+        if self._is_phrase:
+            width = CARD_WIDTH - 200
+            self._word_lbl.setMinimumWidth(width)
+            self._word_lbl.setMaximumWidth(width)
+            height = self._word_lbl.heightForWidth(width)
+            if height > 0:
+                self._word_lbl.setMinimumHeight(height)
+                self._word_lbl.setMaximumHeight(height)
+        else:
+            self._word_lbl.setMinimumWidth(0)
+            self._word_lbl.setMaximumWidth(CARD_WIDTH - 110)
+            self._word_lbl.setMinimumHeight(0)
+            self._word_lbl.setMaximumHeight(16777215)
+
     def _render(self, loading: bool) -> None:
         self._word_lbl.setText(self._display_word or self._word)
+        self._word_lbl.setProperty("phrase", "true" if self._is_phrase else "false")
+        self._word_lbl.style().unpolish(self._word_lbl)
+        self._word_lbl.style().polish(self._word_lbl)
+        self._configure_header_word()
         entry = self._entry
 
-        if entry and entry.lemma:
+        if self._is_phrase:
+            phrase_count = (entry.word_count if entry else 0) or max(1, len(self._word.split()))
+            self._lemma_lbl.setText(f"短语 · {phrase_count} 词")
+            self._lemma_lbl.show()
+        elif entry and entry.lemma:
             self._lemma_lbl.setText(f"原形: {entry.lemma}")
             self._lemma_lbl.show()
         else:
             self._lemma_lbl.hide()
 
         accent_tag = "英" if self._accent == "uk" else "美"
-        ipa_txt = entry.phonetic if (entry and entry.phonetic) else ("查询音标中..." if loading else "点击朗读")
+        if self._is_phrase:
+            ipa_txt = "查询短语释义中..." if loading else "朗读短语"
+        else:
+            ipa_txt = entry.phonetic if (entry and entry.phonetic) else ("查询音标中..." if loading else "点击朗读")
         self._speak_btn.setText(f"🔊 {accent_tag}  {ipa_txt}")
 
-        if entry and entry.phonetic_us and entry.phonetic_uk and entry.phonetic_us != entry.phonetic_uk:
+        if not self._is_phrase and entry and entry.phonetic_us and entry.phonetic_uk and entry.phonetic_us != entry.phonetic_uk:
             alt_text = f"美 {entry.phonetic_us}" if self._accent == "uk" else f"英 {entry.phonetic_uk}"
             self._alt_ipa_lbl.setText(alt_text)
             self._alt_ipa_lbl.show()
@@ -466,7 +514,7 @@ class DictionaryTooltip(QFrame):
         inner_body_w = CARD_WIDTH - 30 - 16  # body_w minus right scroll padding
 
         if loading and entry is None:
-            lbl = QLabel("正在查询完整中文释义、音标与例句...")
+            lbl = QLabel("正在查询短语释义与双语例句..." if self._is_phrase else "正在查询完整中文释义、音标与例句...")
             lbl.setStyleSheet("color: #94a3b8; font-size: 12.5px; padding: 6px 0;")
             lbl.show()
             self._body_layout.addWidget(lbl)
@@ -504,7 +552,7 @@ class DictionaryTooltip(QFrame):
             self._configure_wrapped_label(fb, inner_body_w)
             self._body_layout.addWidget(fb)
 
-        if entry and entry.contraction_note:
+        if not self._is_phrase and entry and entry.contraction_note:
             note = QLabel(f"完整形式: {entry.contraction_note}", self._body_container)
             note.setObjectName("ttContraction")
             self._configure_wrapped_label(note, inner_body_w)

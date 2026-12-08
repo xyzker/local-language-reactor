@@ -3,7 +3,13 @@
 import time
 
 from local_language_reactor.config import LocalStore
-from local_language_reactor.dictionary.service import GOOGLE_WEB_URL, DictionaryService
+from local_language_reactor.dictionary.service import (
+    GOOGLE_WEB_URL,
+    DictionaryService,
+    ExampleSentence,
+    MeaningGroup,
+    build_youdao_voice_url,
+)
 
 
 def test_dictionary_offline_mini_dict_and_cache(tmp_path, monkeypatch):
@@ -289,3 +295,62 @@ def test_translation_provider_preference_and_probe(tmp_path, monkeypatch):
     assert reports[0]["ok"] is True
     assert reports[1]["ok"] is False
     assert reports[2]["ok"] is False
+
+
+def test_lookup_phrase_uses_web_primary_and_caches(tmp_path, monkeypatch):
+    """多词拖选短语应返回短语释义、例句、词数并写入独立缓存。"""
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    def fake_youdao(_word: str):
+        return {
+            "phonetic_us": "",
+            "phonetic_uk": "",
+            "chinese_meanings": [MeaningGroup("短语", ["期待：指对未来的某事充满期待。"])],
+            "web_meanings": [MeaningGroup("网络", ["盼望", "期待", "预期"])],
+            "examples": [
+                ExampleSentence(
+                    "I look forward to hearing from you.",
+                    "I <b>look</b> forward to hearing from you.",
+                    "盼望着收到你的信。",
+                )
+            ],
+        }
+
+    monkeypatch.setattr(svc, "_fetch_youdao_detail", fake_youdao)
+    monkeypatch.setattr(
+        svc,
+        "_fetch_google_dict",
+        lambda _text, is_single_word=True: {
+            "translation": "期待",
+            "chinese_meanings": [MeaningGroup("v.", ["期待", "期盼"])],
+            "examples": [],
+        },
+    )
+    monkeypatch.setattr(svc, "_fetch_mymemory", lambda _text: "")
+
+    entry = svc.lookup_phrase("  “Look forward to!”  ", accent="us")
+    assert entry is not None
+    assert entry.is_phrase is True
+    assert entry.word_count == 3
+    assert entry.chinese_summary.startswith("释义 盼望")
+    assert "网络" in entry.chinese_summary
+    assert entry.examples
+    assert entry.source == "phrase"
+
+    cached = svc.lookup_phrase("look forward to", accent="uk")
+    assert cached is not None
+    assert cached.source == "cache"
+    assert cached.is_phrase is True
+    assert cached.word_count == 3
+    assert cached.audio_url == build_youdao_voice_url(cached.word, "uk")
+
+
+def test_lookup_phrase_single_word_delegates_to_word_lookup(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+    monkeypatch.setattr(svc, "_fetch_json", lambda _url: None)
+
+    entry = svc.lookup_phrase("hello", accent="us")
+    assert entry is not None
+    assert entry.is_phrase is False
+    assert "你好" in entry.chinese_summary
+    assert svc.lookup_phrase("...", accent="us") is None

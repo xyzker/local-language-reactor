@@ -19,6 +19,10 @@ from local_language_reactor.dictionary.mini_dict import load_mini_dict
 CACHE_VERSION = 2
 MAX_EXAMPLES = 4
 FETCH_TIMEOUT = 3.5
+PHRASE_CACHE_PREFIX = "phrase:"
+MAX_PHRASE_CHARS = 300
+MAX_PHRASE_TERMS_PER_GROUP = 8
+PHRASE_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*(?:-[A-Za-z]+)*")
 
 # 整句翻译（「中文译文」）的限流与失败退避参数。
 LINE_CACHE_LIMIT = 800
@@ -94,6 +98,8 @@ class WordEntry:
     chinese_summary: str = ""
     examples: list[ExampleSentence] = field(default_factory=list)
     source: str = "local"
+    is_phrase: bool = False
+    word_count: int = 0
 
     def to_cache_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +118,8 @@ class WordEntry:
                 for e in self.examples
             ],
             "source": self.source,
+            "isPhrase": self.is_phrase,
+            "wordCount": self.word_count,
             "cachedAt": int(time.time() * 1000),
         }
 
@@ -152,6 +160,8 @@ class WordEntry:
             chinese_summary=str(data.get("chineseSummary", "")),
             examples=examples,
             source="cache",
+            is_phrase=bool(data.get("isPhrase", False)),
+            word_count=int(data.get("wordCount", 0) or 0),
         )
 
 
@@ -163,6 +173,19 @@ def format_ipa(raw: str) -> str:
 def build_youdao_voice_url(word: str, accent: str = "us") -> str:
     voice_type = 1 if accent == "uk" else 2
     return f"https://dict.youdao.com/dictvoice?audio={quote(word)}&type={voice_type}"
+
+
+def normalize_phrase_text(raw_text: str) -> str:
+    """Normalize a drag-selected phrase while preserving its internal punctuation."""
+    text = str(raw_text or "").replace("’", "'").replace("‘", "'")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^[^A-Za-z0-9]+", "", text)
+    text = re.sub(r"[^A-Za-z0-9]+$", "", text)
+    return text.strip()
+
+
+def count_phrase_words(text: str) -> int:
+    return len(PHRASE_WORD_RE.findall(str(text or "")))
 
 
 def _split_meanings_outside_parens(text: str) -> list[str]:
@@ -673,6 +696,116 @@ class DictionaryService:
             cache_dict = entry.to_cache_dict()
             self._mem_cache[clean] = cache_dict
             self._persisted_cache[clean] = cache_dict
+            self.store.save_dict_cache(self._persisted_cache)
+
+        return entry
+
+    # -------------------- Phrase lookup --------------------
+    def lookup_phrase(self, raw_text: str, accent: str = "us") -> WordEntry | None:
+        """Look up a multi-word selection and return a phrase-style WordEntry."""
+        clean = normalize_phrase_text(raw_text)
+        word_count = count_phrase_words(clean)
+        if not clean or word_count == 0 or len(clean) > MAX_PHRASE_CHARS:
+            return None
+        if word_count < 2:
+            return self.lookup_word(clean, accent=accent)
+
+        cache_key = f"{PHRASE_CACHE_PREFIX}{clean.lower()}"
+        if cache_key in self._mem_cache:
+            return WordEntry.from_cache_dict(self._mem_cache[cache_key], accent)
+        persisted = self._persisted_cache.get(cache_key)
+        if isinstance(persisted, dict) and persisted.get("v") == CACHE_VERSION and persisted.get("chineseSummary"):
+            self._mem_cache[cache_key] = persisted
+            return WordEntry.from_cache_dict(persisted, accent)
+
+        youdao_res = self._fetch_youdao_detail(clean)
+        google_res = self._fetch_google_dict(clean, is_single_word=True)
+
+        web_primary = ""
+        if youdao_res:
+            for group in youdao_res.get("web_meanings", []):
+                if group.meanings:
+                    web_primary = group.meanings[0]
+                    break
+        translation = web_primary or ((google_res or {}).get("translation") or "")
+        if not translation:
+            translation = self._fetch_mymemory(clean)
+
+        groups: list[MeaningGroup] = []
+        seen: set[str] = set()
+
+        def add_group(pos: str, meanings: list[str]) -> None:
+            accepted: list[str] = []
+            for raw in meanings:
+                meaning = str(raw or "").strip()
+                if not meaning:
+                    continue
+                key = meaning.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                accepted.append(meaning)
+                if len(accepted) >= MAX_PHRASE_TERMS_PER_GROUP:
+                    break
+            if accepted:
+                groups.append(MeaningGroup(pos=pos, meanings=accepted))
+
+        if translation:
+            add_group("释义", [translation])
+        if google_res:
+            for group in google_res.get("chinese_meanings", []):
+                add_group(group.pos, group.meanings)
+        if youdao_res:
+            for group in youdao_res.get("chinese_meanings", []):
+                add_group(group.pos or "短语", group.meanings)
+            for group in youdao_res.get("web_meanings", []):
+                add_group(group.pos or "短语", group.meanings)
+
+        chinese_meanings = merge_meaning_groups(groups)
+
+        examples: list[ExampleSentence] = []
+        seen_examples: set[str] = set()
+
+        def add_examples(candidates: list[ExampleSentence]) -> None:
+            for ex in candidates:
+                if len(examples) >= MAX_EXAMPLES:
+                    return
+                key = re.sub(r"[^a-z0-9]", "", ex.en.lower())
+                if not key or key in seen_examples:
+                    continue
+                seen_examples.add(key)
+                examples.append(ex)
+
+        if youdao_res:
+            add_examples(youdao_res.get("examples", []))
+        if google_res:
+            add_examples(google_res.get("examples", []))
+
+        if chinese_meanings:
+            summary = " | ".join(
+                f"{m.pos + ' ' if m.pos else ''}{'；'.join(m.meanings)}" for m in chinese_meanings
+            )
+        else:
+            summary = translation
+
+        source = "phrase" if (youdao_res or google_res) else "fallback"
+        entry = WordEntry(
+            word=clean,
+            audio_url=build_youdao_voice_url(clean, accent),
+            audio_us=build_youdao_voice_url(clean, "us"),
+            audio_uk=build_youdao_voice_url(clean, "uk"),
+            chinese_meanings=chinese_meanings,
+            chinese_summary=summary or "未查询到短语释义",
+            examples=examples[:MAX_EXAMPLES],
+            source=source,
+            is_phrase=True,
+            word_count=word_count,
+        )
+
+        if summary:
+            cache_dict = entry.to_cache_dict()
+            self._mem_cache[cache_key] = cache_dict
+            self._persisted_cache[cache_key] = cache_dict
             self.store.save_dict_cache(self._persisted_cache)
 
         return entry

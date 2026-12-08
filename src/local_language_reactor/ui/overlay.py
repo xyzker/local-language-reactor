@@ -118,6 +118,9 @@ class WordTokenLabel(QLabel):
     hovered = Signal(object)
     left = Signal(object)
     clicked = Signal(object)
+    pressed = Signal(object)
+    dragged = Signal(object, QPoint)
+    released = Signal(object)
 
     def __init__(self, text: str, normalized: str, context: str, parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
@@ -125,7 +128,9 @@ class WordTokenLabel(QLabel):
         self.display_word = text
         self.context = context
         self._active = False
+        self._selected = False
         self._saved = False
+        self._pressed = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self._apply_style()
@@ -140,9 +145,21 @@ class WordTokenLabel(QLabel):
             self._active = active
             self._apply_style()
 
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self._apply_style()
+
     def _apply_style(self) -> None:
-        bg = "rgba(56, 189, 248, 0.34)" if self._active else "transparent"
-        color = "#7dd3fc" if self._active else "#ffffff"
+        if self._selected:
+            bg = "rgba(56, 189, 248, 0.42)"
+            color = "#7dd3fc"
+        elif self._active:
+            bg = "rgba(56, 189, 248, 0.34)"
+            color = "#7dd3fc"
+        else:
+            bg = "transparent"
+            color = "#ffffff"
         # Always reserve the underline border space (transparent when unsaved) so toggling a
         # saved word never changes this token's size hint and the subtitle card stays put.
         underline = "2px solid rgba(250, 204, 21, 0.85)" if self._saved else "2px solid transparent"
@@ -161,10 +178,26 @@ class WordTokenLabel(QLabel):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.pressed.emit(self)
             event.accept()
-            self.clicked.emit(self)
             return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._pressed and event.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit(self, event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            self.released.emit(self)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class SubtitleOverlay(QFrame):
@@ -173,6 +206,8 @@ class SubtitleOverlay(QFrame):
     word_hovered = Signal(str, str, str, QRect, object)  # word, display, context, global_rect, token_widget
     word_left = Signal()
     word_clicked = Signal(str, str, str, QRect, object)
+    phrase_selected = Signal(str, str, QRect)  # phrase, context, global_rect
+    phrase_drag_started = Signal()  # a word was pressed; a multi-word drag may follow
     toggle_setting_requested = Signal(str)
     calibrate_requested = Signal()
     position_changed = Signal(object)  # [x_ratio, y_ratio] or None
@@ -188,6 +223,12 @@ class SubtitleOverlay(QFrame):
         self._active_word_widget: WordTokenLabel | None = None
         self._word_widgets: list[WordTokenLabel] = []
         self._punct_widgets: list[QLabel] = []
+        self._phrase_selecting = False
+        self._phrase_anchor_idx = -1
+        self._phrase_current_idx = -1
+        self._phrase_selected_widgets: list[WordTokenLabel] = []
+        self._pending_subtitle: tuple[str, str] | None = None
+        self._selection_hosts: set[QWidget] = set()
         self._current_en_text: str | None = None
         self._custom_pos: list[float] | None = None
         self._font_family = "Segoe UI"
@@ -251,7 +292,7 @@ class SubtitleOverlay(QFrame):
         self._drag_lbl = QPushButton("⋮⋮ 拖动")
         self._drag_lbl.setObjectName("miniBtn")
         self._drag_lbl.setCursor(Qt.CursorShape.OpenHandCursor)
-        self._drag_lbl.setToolTip("按住拖动字幕位置（双击复位）")
+        self._drag_lbl.setToolTip("按住拖动字幕位置（双击复位）；在单词上拖选多个单词可查短语")
 
         self._btn_cn = QPushButton("中译")
         self._btn_cn.setObjectName("miniBtn")
@@ -293,6 +334,8 @@ class SubtitleOverlay(QFrame):
 
         self._en_container = QWidget()
         self._en_container.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._en_container.installEventFilter(self)
+        self._selection_hosts.add(self._en_container)
         self._flow = FlowLayout(self._en_container, h_spacing=5, v_spacing=4)
         self._flow.setContentsMargins(0, 0, 0, 0)
         box_lay.addWidget(self._en_container, 0, Qt.AlignmentFlag.AlignCenter)
@@ -310,6 +353,10 @@ class SubtitleOverlay(QFrame):
     def is_dragging(self) -> bool:
         """Return whether the subtitle overlay is currently being dragged."""
         return self._dragging
+
+    def is_phrase_selecting(self) -> bool:
+        """Return whether a word press/drag selection is currently in progress."""
+        return self._phrase_selecting
 
     def _make_fonts(self) -> tuple[QFont, QFont]:
         en_font = QFont(self._font_family)
@@ -331,6 +378,8 @@ class SubtitleOverlay(QFrame):
         super().leaveEvent(event)
 
     def eventFilter(self, obj, event: QEvent) -> bool:
+        if obj in self._selection_hosts and self._handle_selection_host_event(event):
+            return True
         box = getattr(self, "_box", None)
         drag_lbl = getattr(self, "_drag_lbl", None)
         if obj in (box, drag_lbl):
@@ -399,13 +448,27 @@ class SubtitleOverlay(QFrame):
         for lbl in self._word_widgets:
             lbl.set_saved(lbl.word in words)
 
-    def clear_active_word(self) -> None:
+    def clear_active_word(self, include_phrase: bool = True) -> None:
         if self._active_word_widget is not None:
             try:
                 self._active_word_widget.set_active(False)
             except RuntimeError:
                 pass
             self._active_word_widget = None
+        if include_phrase:
+            self.clear_phrase_selection()
+
+    def clear_phrase_selection(self) -> None:
+        """Clear multi-word selection state and visuals."""
+        self._phrase_selecting = False
+        self._phrase_anchor_idx = -1
+        self._phrase_current_idx = -1
+        for widget in self._phrase_selected_widgets:
+            try:
+                widget.set_selected(False)
+            except RuntimeError:
+                pass
+        self._phrase_selected_widgets = []
 
     def set_subtitle(self, en_text: str, cn_text: str = "") -> None:
         """Render one cue.
@@ -414,6 +477,12 @@ class SubtitleOverlay(QFrame):
         translation is still in flight the row stays hidden instead of showing a placeholder
         such as "翻译中...", which made the card grow/shrink and the subtitle visibly jump.
         """
+        if self._phrase_selecting:
+            # Do not replace the tokens while the user is dragging across them; a cue
+            # boundary in the middle of a slow selection used to destroy the drag.
+            self._pending_subtitle = (en_text, cn_text)
+            return
+        self._pending_subtitle = None
         if not en_text:
             self._current_en_text = None
             self.hide()
@@ -437,6 +506,9 @@ class SubtitleOverlay(QFrame):
         lbl = QLabel(txt, parent)
         lbl.setFont(font)
         lbl.setContentsMargins(0, 0, 0, 0)
+        # Punctuation is part of the selectable text line: let presses fall through to the
+        # surrounding text host so they start a word selection instead of dragging the card.
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lbl.setStyleSheet("color: #e2e8f0; background: transparent; padding: 0px; margin: 0px;")
         self._punct_widgets.append(lbl)
         return lbl
@@ -447,6 +519,11 @@ class SubtitleOverlay(QFrame):
 
     def _rebuild_tokens(self, text: str) -> None:
         self._active_word_widget = None
+        self._phrase_selecting = False
+        self._phrase_anchor_idx = -1
+        self._phrase_current_idx = -1
+        self._phrase_selected_widgets.clear()
+        self._selection_hosts = {self._en_container}
         self._word_widgets.clear()
         self._punct_widgets.clear()
         while self._flow.count():
@@ -502,7 +579,9 @@ class SubtitleOverlay(QFrame):
             word_lbl.set_saved(tok.normalized in self._saved_words)
             word_lbl.hovered.connect(self._on_word_hovered)
             word_lbl.left.connect(self._on_word_left)
-            word_lbl.clicked.connect(self._on_word_clicked)
+            word_lbl.pressed.connect(self._on_word_pressed)
+            word_lbl.dragged.connect(self._on_word_dragged)
+            word_lbl.released.connect(self._on_word_released)
             self._word_widgets.append(word_lbl)
 
             if pending_leading or trailing:
@@ -510,6 +589,10 @@ class SubtitleOverlay(QFrame):
                 grp_lay = QHBoxLayout(grp)
                 grp_lay.setContentsMargins(0, 0, 0, 0)
                 grp_lay.setSpacing(0)
+                # Presses on the attached punctuation (transparent labels) land here and
+                # still begin a word drag instead of moving the whole subtitle card.
+                grp.installEventFilter(self)
+                self._selection_hosts.add(grp)
                 if pending_leading:
                     p_lead = self._make_punct_label(pending_leading, en_font, grp)
                     p_lead.show()
@@ -537,14 +620,163 @@ class SubtitleOverlay(QFrame):
         self._flow.invalidate()
 
     def _on_word_hovered(self, lbl: WordTokenLabel) -> None:
-        self.clear_active_word()
+        if self._phrase_selecting:
+            return
+        self.clear_active_word(include_phrase=False)
         self._active_word_widget = lbl
         lbl.set_active(True)
         g_rect = QRect(lbl.mapToGlobal(QPoint(0, 0)), lbl.size())
         self.word_hovered.emit(lbl.word, lbl.display_word, lbl.context, g_rect, lbl)
 
     def _on_word_left(self, lbl: WordTokenLabel) -> None:
+        if self._phrase_selecting:
+            return
         self.word_left.emit()
+
+    def _start_phrase_selection(self, index: int) -> None:
+        """Begin a drag selection anchored at ``index`` (word label or text host press)."""
+        if not 0 <= index < len(self._word_widgets):
+            return
+        self.clear_active_word()
+        self._phrase_selecting = True
+        self._phrase_anchor_idx = index
+        self._phrase_current_idx = index
+        word = self._word_widgets[index]
+        self._phrase_selected_widgets = [word]
+        word.set_selected(True)
+        # Let the window cancel pending hover timers before they can wipe this selection.
+        self.phrase_drag_started.emit()
+        # Cancel any pending hover lookup so a drag does not pop up a word card.
+        self.word_left.emit()
+
+    def _handle_selection_host_event(self, event: QEvent) -> bool:
+        """Route presses/moves on the text container (gaps, punctuation) into word selection."""
+        if event.type() == QEvent.Type.MouseButtonPress:
+            me = event
+            if isinstance(me, QMouseEvent) and me.button() == Qt.MouseButton.LeftButton:
+                index = self._word_index_at_global(me.globalPosition().toPoint())
+                if index >= 0:
+                    self._start_phrase_selection(index)
+                    event.accept()
+                    return True
+            return False
+        if not self._phrase_selecting:
+            return False
+        if event.type() == QEvent.Type.MouseMove:
+            me = event
+            if isinstance(me, QMouseEvent) and me.buttons() & Qt.MouseButton.LeftButton:
+                self._drag_phrase_to_global(me.globalPosition().toPoint())
+                event.accept()
+                return True
+        elif event.type() == QEvent.Type.MouseButtonRelease:
+            me = event
+            if isinstance(me, QMouseEvent) and me.button() == Qt.MouseButton.LeftButton:
+                self._drag_phrase_to_global(me.globalPosition().toPoint())
+                self._finish_phrase_selection(None)
+                event.accept()
+                return True
+        return False
+
+    def _on_word_pressed(self, lbl: WordTokenLabel) -> None:
+        index = self._word_index(lbl)
+        if index < 0:
+            return
+        self._start_phrase_selection(index)
+
+    def _drag_phrase_to_global(self, global_pos: QPoint) -> None:
+        if not self._phrase_selecting:
+            return
+        target = self._word_index_at_global(global_pos)
+        if target >= 0 and target != self._phrase_current_idx:
+            self._update_phrase_selection(target)
+
+    def _on_word_dragged(self, lbl: WordTokenLabel, global_pos: QPoint) -> None:
+        self._drag_phrase_to_global(global_pos)
+
+    def _on_word_released(self, lbl: WordTokenLabel) -> None:
+        if not self._phrase_selecting:
+            return
+        self._finish_phrase_selection(lbl)
+
+    def _finish_phrase_selection(self, fallback_lbl: WordTokenLabel | None) -> None:
+        if not self._phrase_selecting:
+            return
+        self._phrase_selecting = False
+        selected = list(self._phrase_selected_widgets)
+        self._phrase_current_idx = -1
+
+        if len(selected) >= 2:
+            self._phrase_anchor_idx = -1
+            phrase = " ".join(widget.display_word for widget in selected)
+            context = selected[0].context
+            phrase_rect = QRect()
+            for widget in selected:
+                rect = QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
+                phrase_rect = rect if phrase_rect.isNull() else phrase_rect.united(rect)
+            self.phrase_selected.emit(phrase, context, phrase_rect)
+            self._flush_pending_subtitle()
+            return
+
+        anchor_lbl = selected[0] if selected else fallback_lbl
+        self.clear_phrase_selection()
+        if anchor_lbl is not None:
+            self._on_word_clicked(anchor_lbl)
+        self._flush_pending_subtitle()
+
+    def _flush_pending_subtitle(self) -> None:
+        """Apply a cue that arrived while the user was still dragging words."""
+        pending = self._pending_subtitle
+        if pending is None or self._phrase_selecting:
+            return
+        self._pending_subtitle = None
+        self.set_subtitle(*pending)
+
+    def _word_index(self, lbl: WordTokenLabel) -> int:
+        try:
+            return self._word_widgets.index(lbl)
+        except ValueError:
+            return -1
+
+    def _word_index_at_global(self, global_pos: QPoint) -> int:
+        """Return the word under the cursor, falling back to the nearest word.
+
+        Requiring an exact hit made drag-selection almost unusable: crossing the few
+        pixels of spacing between words (or drifting slightly above/below the text
+        line) produced no update, so a slow drag frequently ended up selecting a
+        single word. Pick the closest word box within a small tolerance instead.
+        """
+        best_idx = -1
+        best_dist: int | None = None
+        for idx, lbl in enumerate(self._word_widgets):
+            if not lbl.isVisible():
+                continue
+            rect = QRect(lbl.mapToGlobal(QPoint(0, 0)), lbl.size())
+            if rect.contains(global_pos):
+                return idx
+            dx = max(rect.left() - global_pos.x(), 0, global_pos.x() - rect.right())
+            dy = max(rect.top() - global_pos.y(), 0, global_pos.y() - rect.bottom())
+            dist = dx * dx + dy * dy
+            if best_dist is None or dist < best_dist:
+                best_idx, best_dist = idx, dist
+        if best_idx >= 0 and best_dist is not None and best_dist <= 48 * 48:
+            return best_idx
+        return -1
+
+    def _update_phrase_selection(self, current_idx: int) -> None:
+        if self._phrase_anchor_idx < 0:
+            return
+        start, end = sorted((self._phrase_anchor_idx, current_idx))
+        for widget in self._phrase_selected_widgets:
+            try:
+                widget.set_selected(False)
+            except RuntimeError:
+                pass
+        selected: list[WordTokenLabel] = []
+        for widget in self._word_widgets[start : end + 1]:
+            widget.set_selected(True)
+            selected.append(widget)
+        self._phrase_selected_widgets = selected
+        self._phrase_current_idx = current_idx
 
     def _on_word_clicked(self, lbl: WordTokenLabel) -> None:
         self.clear_active_word()

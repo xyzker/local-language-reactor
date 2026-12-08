@@ -907,6 +907,8 @@ class MainWindow(QMainWindow):
         self._overlay.word_hovered.connect(lambda w, d, c, r, _obj: self._on_word_hovered(w, d, c, r))
         self._overlay.word_left.connect(self._on_word_left)
         self._overlay.word_clicked.connect(lambda w, d, c, r, _obj: self._on_word_clicked(w, d, c, r))
+        self._overlay.phrase_drag_started.connect(self._on_phrase_drag_started)
+        self._overlay.phrase_selected.connect(self._on_phrase_selected)
         self._overlay.toggle_setting_requested.connect(self._toggle_setting)
         self._overlay.calibrate_requested.connect(lambda: self.open_subtitle_studio(2))
         self._overlay.position_changed.connect(self._on_overlay_position_saved)
@@ -922,6 +924,7 @@ class MainWindow(QMainWindow):
         self._sidebar.word_hovered.connect(self._on_word_hovered)
         self._sidebar.word_hover_left.connect(self._on_word_left)
         self._sidebar.word_clicked.connect(self._on_word_clicked)
+        self._sidebar.phrase_selected.connect(self._on_phrase_selected)
         self._sidebar.close_requested.connect(self.toggle_sidebar)
 
         # Tooltip
@@ -1641,6 +1644,13 @@ class MainWindow(QMainWindow):
     def _on_word_hovered(self, word: str, display_word: str, context: str, global_rect: QRect) -> None:
         if not self.settings.enabled or self.settings.trigger_mode == "click":
             return
+        # A pinned phrase card must survive the hover that follows the release: the
+        # pointer is still sitting on one of the selected words, and its hover lookup
+        # used to replace the phrase card ~135 ms after it appeared.
+        if self._tooltip_visible and self._tooltip_pinned and self._tooltip.current_is_phrase():
+            self._hover_intent_timer.stop()
+            self._hide_tooltip_timer.stop()
+            return
         self._hide_tooltip_timer.stop()
         self._hover_intent_timer.stop()
         if self._tooltip_pinned and self._tooltip.current_word() == word:
@@ -1649,6 +1659,8 @@ class MainWindow(QMainWindow):
         self._hover_intent_timer.start(135)
 
     def _fire_hover_lookup(self) -> None:
+        if self._tooltip_visible and self._tooltip_pinned and self._tooltip.current_is_phrase():
+            return
         if not self._hover_word_args:
             return
         word, display_word, context, global_rect = self._hover_word_args
@@ -1663,8 +1675,29 @@ class MainWindow(QMainWindow):
 
     def _on_word_left(self) -> None:
         self._hover_intent_timer.stop()
+        # A word press starts a drag selection. The 220 ms hover-hide timer used to fire
+        # mid-drag, clear the in-progress selection and resume playback, which made any
+        # normal-speed multi-word drag collapse back to a single word. Never arm/kill the
+        # hide timer while a selection is being dragged in the card or the transcript.
+        if self._overlay.is_phrase_selecting() or self._sidebar.is_word_selecting():
+            self._hide_tooltip_timer.stop()
+            return
         if not self._tooltip_pinned:
             self._hide_tooltip_timer.start(220)
+
+    def _on_phrase_drag_started(self) -> None:
+        """Cancel pending hover work as soon as a word drag begins."""
+        self._hover_intent_timer.stop()
+        self._hide_tooltip_timer.stop()
+        # Freeze the current cue so the tokens being dragged cannot be replaced mid-drag.
+        if (
+            self._video_path
+            and not self._video_widget.is_paused()
+            and self.settings.auto_pause_on_hover
+        ):
+            self._video_widget.set_paused(True)
+            self._paused_by_click = True
+            self._paused_by_hover = False
 
     def _on_word_clicked(self, word: str, display_word: str, context: str, global_rect: QRect) -> None:
         if not self.settings.enabled:
@@ -1673,6 +1706,68 @@ class MainWindow(QMainWindow):
         self._hide_tooltip_timer.stop()
         self._show_word_tooltip(word, display_word, context, global_rect, pinned=True, pronounce=True)
 
+    def _on_phrase_selected(self, phrase: str, context: str, global_rect: QRect) -> None:
+        """A multi-word drag selection was released in the overlay or transcript."""
+        if not self.settings.enabled or not str(phrase or "").strip():
+            return
+        self._hover_intent_timer.stop()
+        self._hide_tooltip_timer.stop()
+        self._show_phrase_tooltip(phrase, context, global_rect)
+
+    def _show_phrase_tooltip(self, phrase: str, context: str, anchor_global_rect: QRect) -> None:
+        """Show a pinned, auto-pronounced card for a selected multi-word phrase."""
+        self._hide_tooltip_timer.stop()
+
+        if self._video_path and not self._video_widget.is_paused():
+            if self.settings.auto_pause_on_hover:
+                self._video_widget.set_paused(True)
+                self._paused_by_click = True
+                self._paused_by_hover = False
+        elif self._paused_by_hover:
+            self._paused_by_hover = False
+            self._paused_by_click = True
+
+        display_phrase = str(phrase or "").strip()
+        self._tooltip_visible = True
+        self._tooltip_pinned = True
+        self._tooltip_dismissed_on_press = False
+        self._tooltip_dismissed_was_auto_paused = False
+        self._current_lookup_context = context
+        self._tooltip_anchor_rect = anchor_global_rect
+        self._lookup_seq += 1
+        seq = self._lookup_seq
+
+        is_saved = display_phrase.lower() in self.saved_words
+        self._tooltip.show_loading(
+            display_phrase,
+            display_phrase,
+            self.settings.accent,
+            is_saved,
+            pinned=True,
+            is_phrase=True,
+        )
+        self._tooltip.position_near_global_rect(anchor_global_rect)
+
+        if self.settings.auto_pronounce_on_hover:
+            self._pronounce_text(display_phrase, "")
+
+        accent = self.settings.accent
+        word_count = max(1, len(display_phrase.split()))
+
+        def _worker() -> None:
+            entry = self.dict_service.lookup_phrase(display_phrase, accent=accent)
+            if entry is None:
+                entry = WordEntry(
+                    word=display_phrase,
+                    chinese_summary="未查询到短语释义",
+                    source="fallback",
+                    is_phrase=True,
+                    word_count=word_count,
+                )
+            self._dict_lookup_done.emit(seq, display_phrase, display_phrase, entry)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _on_tooltip_hover_changed(self, inside: bool) -> None:
         if inside:
             self._hide_tooltip_timer.stop()
@@ -1680,8 +1775,11 @@ class MainWindow(QMainWindow):
             self._hide_tooltip_timer.start(220)
 
     def _on_hide_timer_timeout(self) -> None:
-        if not self._tooltip_pinned:
-            self._hide_tooltip(resume=True)
+        if self._tooltip_pinned:
+            return
+        if self._overlay.is_phrase_selecting() or self._sidebar.is_word_selecting():
+            return
+        self._hide_tooltip(resume=True)
 
     def _show_word_tooltip(
         self,
@@ -1693,6 +1791,8 @@ class MainWindow(QMainWindow):
         pronounce: bool,
     ) -> None:
         self._hide_tooltip_timer.stop()
+        self._overlay.clear_phrase_selection()
+        self._sidebar.clear_word_selection()
 
         # Auto-pause logic identical to youtube-language-reactor
         if self._video_path and not self._video_widget.is_paused():
@@ -1758,10 +1858,17 @@ class MainWindow(QMainWindow):
         self._paused_by_click = False
         self._lookup_seq += 1
         self._tooltip.hide()
-        self._overlay.clear_active_word()
+        # Keep an active drag selection intact; it is cleared when the drag finishes or
+        # when the next deliberate lookup replaces it.
+        overlay_selecting = self._overlay.is_phrase_selecting()
+        sidebar_selecting = self._sidebar.is_word_selecting()
+        self._overlay.clear_active_word(include_phrase=not overlay_selecting)
+        if not sidebar_selecting:
+            self._sidebar.clear_word_selection()
 
         if resume and self._video_path and self._video_widget.is_paused() and (was_hover or was_click):
-            self._video_widget.set_paused(False)
+            if not overlay_selecting and not sidebar_selecting:
+                self._video_widget.set_paused(False)
 
     def _pronounce_text(self, text: str, audio_url: str = "") -> None:
         self.speaker.pronounce(

@@ -133,6 +133,8 @@ class CueItemDelegate(QStyledItemDelegate):
         self._saved_words: set[str] = set()
         self._hovered_row = -1
         self._hovered_word_idx = -1
+        self._selection_row = -1
+        self._selection_range: tuple[int, int] | None = None
         self._layout_cache: dict[tuple[int, int, bool, str, str], RowLayout] = {}
 
     def invalidate_cache(self) -> None:
@@ -148,6 +150,14 @@ class CueItemDelegate(QStyledItemDelegate):
     def set_hovered_token(self, row: int, word_idx: int) -> None:
         self._hovered_row = row
         self._hovered_word_idx = word_idx
+
+    def set_selected_range(self, row: int, start: int, end: int) -> None:
+        self._selection_row = row
+        self._selection_range = (min(start, end), max(start, end))
+
+    def clear_selection(self) -> None:
+        self._selection_row = -1
+        self._selection_range = None
 
     def _compute_layout(self, cue_idx: int, cue: SubtitleCue, cn_text: str, width: int) -> RowLayout:
         key = (cue_idx, width, self._show_cn, self._font_family, cn_text if self._show_cn else "")
@@ -265,12 +275,22 @@ class CueItemDelegate(QStyledItemDelegate):
         for idx_box, wb in enumerate(layout.word_boxes):
             r = wb.rect.translated(origin)
             is_hov_word = wb.is_word and index.row() == self._hovered_row and idx_box == self._hovered_word_idx
-            if is_hov_word:
+            is_selected_word = (
+                wb.is_word
+                and index.row() == self._selection_row
+                and self._selection_range is not None
+                and self._selection_range[0] <= idx_box <= self._selection_range[1]
+            )
+            if is_selected_word:
+                painter.setBrush(QColor(56, 189, 248, 105))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(r, 4, 4)
+            elif is_hov_word:
                 painter.setBrush(QColor(56, 189, 248, 85))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRoundedRect(r, 4, 4)
 
-            painter.setPen(QColor("#7dd3fc") if is_hov_word else QColor("#f1f5f9"))
+            painter.setPen(QColor("#7dd3fc") if (is_selected_word or is_hov_word) else QColor("#f1f5f9"))
             painter.drawText(r, Qt.AlignmentFlag.AlignCenter if wb.is_word else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wb.text)
 
             if wb.is_word and wb.normalized in self._saved_words:
@@ -294,6 +314,7 @@ class TranscriptListView(QListView):
     word_hovered = Signal(str, str, str, QRect)
     word_hover_left = Signal()
     word_clicked = Signal(str, str, str, QRect)
+    phrase_selected = Signal(str, str, QRect)
     close_requested = Signal()
     user_scrolled = Signal()
 
@@ -308,6 +329,10 @@ class TranscriptListView(QListView):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setStyleSheet("QListView { background: transparent; border: none; }")
         self._last_hover_key: tuple[int, int] | None = None
+        self._selecting = False
+        self._sel_row = -1
+        self._sel_anchor_idx = -1
+        self._sel_current_idx = -1
 
     def resizeEvent(self, event) -> None:
         self._delegate.invalidate_cache()
@@ -321,6 +346,76 @@ class TranscriptListView(QListView):
     def leaveEvent(self, event: QEvent) -> None:
         self._clear_hover()
         super().leaveEvent(event)
+
+    def clear_selection(self) -> None:
+        self._selecting = False
+        self._sel_row = -1
+        self._sel_anchor_idx = -1
+        self._sel_current_idx = -1
+        self._delegate.clear_selection()
+        self.viewport().update()
+
+    def is_word_selecting(self) -> bool:
+        """Return whether a multi-word drag selection is currently in progress."""
+        return self._selecting
+
+    @staticmethod
+    def _nearest_word_box_index(layout: RowLayout, local_pos: QPoint, max_dist: int = 48) -> int | None:
+        """Find the closest word box, tolerating gaps and punctuation between words."""
+        best_idx: int | None = None
+        best_dist: int | None = None
+        for box_idx, wb in enumerate(layout.word_boxes):
+            if not wb.is_word:
+                continue
+            rect = wb.rect
+            if rect.contains(local_pos):
+                return box_idx
+            dx = max(rect.left() - local_pos.x(), 0, local_pos.x() - rect.right())
+            dy = max(rect.top() - local_pos.y(), 0, local_pos.y() - rect.bottom())
+            dist = dx * dx + dy * dy
+            if best_dist is None or dist < best_dist:
+                best_idx, best_dist = box_idx, dist
+        if best_idx is not None and best_dist is not None and best_dist <= max_dist * max_dist:
+            return best_idx
+        return None
+
+    def _word_index_for_drag(self, pos: QPoint) -> int | None:
+        """Map a drag position to a word index inside the row where the drag started."""
+        model = self.model()
+        if model is None or self._sel_row < 0:
+            return None
+        row_idx = model.index(self._sel_row, 0)
+        if not row_idx.isValid():
+            return None
+        row_rect = self.visualRect(row_idx)
+        if not row_rect.isValid():
+            return None
+        layout = self._delegate.get_layout_for_index(row_idx, max(220, row_rect.width()))
+        if layout is None:
+            return None
+        local = pos - row_rect.topLeft()
+        # Let a slightly wobbly horizontal drag keep extending the selection instead of
+        # dying the moment the pointer drifts off the row's text line.
+        if local.y() < -32 or local.y() > row_rect.height() + 32:
+            return None
+        return self._nearest_word_box_index(layout, local)
+
+    def _row_word_index_at(self, idx, row_rect: QRect, viewport_pos: QPoint) -> int | None:
+        """Find the word nearest to a press in the row's text area (gaps/punctuation)."""
+        layout = self._delegate.get_layout_for_index(idx, max(220, row_rect.width()))
+        if layout is None:
+            return None
+        local = viewport_pos - row_rect.topLeft()
+        text_rect = QRect()
+        for wb in layout.word_boxes:
+            if not wb.text.strip():
+                continue
+            text_rect = wb.rect if text_rect.isNull() else text_rect.united(wb.rect)
+        # Only treat presses on the rendered text line (plus a small margin) as selection; a
+        # click on the empty part of the row keeps its original seek behaviour.
+        if text_rect.isNull() or not text_rect.adjusted(-8, -6, 8, 6).contains(local):
+            return None
+        return self._nearest_word_box_index(layout, local)
 
     def _clear_hover(self) -> None:
         if self._last_hover_key is not None:
@@ -347,6 +442,19 @@ class TranscriptListView(QListView):
         return idx, "row", None, rect
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._selecting:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                target = self._word_index_for_drag(event.pos())
+                if target is not None and target != self._sel_current_idx and self._sel_anchor_idx >= 0:
+                    self._sel_current_idx = target
+                    self._delegate.set_selected_range(self._sel_row, self._sel_anchor_idx, target)
+                    self.viewport().update()
+                event.accept()
+                return
+            # The button was released without us seeing the release event.
+            self._finish_word_selection()
+            return
+
         idx, kind, payload, row_rect = self._hit_test(event.pos())
         if idx is None:
             self._clear_hover()
@@ -383,6 +491,17 @@ class TranscriptListView(QListView):
         self._delegate.set_hovered_token(idx.row(), -1)
         self.viewport().update()
 
+    def _begin_word_selection(self, row: int, w_idx: int) -> None:
+        self._selecting = True
+        self._sel_row = row
+        self._sel_anchor_idx = w_idx
+        self._sel_current_idx = w_idx
+        self._last_hover_key = None
+        self._delegate.set_hovered_token(-1, -1)
+        self._delegate.set_selected_range(row, w_idx, w_idx)
+        self.viewport().update()
+        self.word_hover_left.emit()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
             return
@@ -395,13 +514,81 @@ class TranscriptListView(QListView):
         cue_idx, cue, _, _ = data
         if kind == "time":
             self.cue_seek_requested.emit(cue_idx)
-        elif kind == "word" and payload is not None and row_rect is not None:
-            _, wb = payload
+            return
+        if kind == "word" and payload is not None and row_rect is not None:
+            w_idx, _wb = payload
+            self._begin_word_selection(idx.row(), w_idx)
+            event.accept()
+            return
+        if kind == "row" and row_rect is not None:
+            # Like selecting text: a press in the spaces/punctuation between words starts a
+            # word drag instead of being ignored (it used to seek the cue).
+            w_idx = self._row_word_index_at(idx, row_rect, event.pos())
+            if w_idx is not None:
+                self._begin_word_selection(idx.row(), w_idx)
+                event.accept()
+                return
+        self.cue_seek_requested.emit(cue_idx)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._selecting:
+            self._finish_word_selection()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _finish_word_selection(self) -> None:
+        if not self._selecting:
+            return
+        row = self._sel_row
+        anchor = self._sel_anchor_idx
+        current = self._sel_current_idx
+        self._selecting = False
+        self._sel_row = -1
+        self._sel_anchor_idx = -1
+        self._sel_current_idx = -1
+
+        if row < 0 or anchor < 0:
+            self.clear_selection()
+            return
+        model = self.model()
+        idx = model.index(row, 0) if model is not None else QModelIndex()
+        data = idx.data(Qt.ItemDataRole.UserRole) if idx.isValid() else None
+        if not data:
+            self.clear_selection()
+            return
+        _cue_idx, cue, _, _ = data
+        row_rect = self.visualRect(idx)
+        layout = self._delegate.get_layout_for_index(idx, max(220, row_rect.width()))
+        if layout is None:
+            self.clear_selection()
+            return
+
+        selected_boxes = [
+            (box_idx, wb)
+            for box_idx, wb in enumerate(layout.word_boxes)
+            if wb.is_word and min(anchor, current) <= box_idx <= max(anchor, current)
+        ]
+
+        if len(selected_boxes) >= 2:
+            phrase = " ".join(wb.text for _, wb in selected_boxes)
+            phrase_rect = QRect()
+            for _box_idx, wb in selected_boxes:
+                word_rect = wb.rect.translated(row_rect.topLeft())
+                global_rect = QRect(self.viewport().mapToGlobal(word_rect.topLeft()), word_rect.size())
+                phrase_rect = global_rect if phrase_rect.isNull() else phrase_rect.united(global_rect)
+            self._delegate.set_selected_range(row, anchor, current)
+            self.viewport().update()
+            self.phrase_selected.emit(phrase, cue.text, phrase_rect)
+            return
+
+        self._delegate.clear_selection()
+        self.viewport().update()
+        if selected_boxes:
+            _box_idx, wb = selected_boxes[0]
             word_rect = wb.rect.translated(row_rect.topLeft())
             global_rect = QRect(self.viewport().mapToGlobal(word_rect.topLeft()), word_rect.size())
             self.word_clicked.emit(wb.normalized, wb.text, cue.text, global_rect)
-        else:
-            self.cue_seek_requested.emit(cue_idx)
 
 
 class TranscriptSidebar(QFrame):
@@ -417,6 +604,7 @@ class TranscriptSidebar(QFrame):
     word_hovered = Signal(str, str, str, QRect)
     word_hover_left = Signal()
     word_clicked = Signal(str, str, str, QRect)
+    phrase_selected = Signal(str, str, QRect)
     close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -644,6 +832,7 @@ class TranscriptSidebar(QFrame):
         self._list_view.word_hovered.connect(self.word_hovered.emit)
         self._list_view.word_hover_left.connect(self.word_hover_left.emit)
         self._list_view.word_clicked.connect(self.word_clicked.emit)
+        self._list_view.phrase_selected.connect(self.phrase_selected.emit)
         self._list_view.user_scrolled.connect(self._mark_manual_scroll)
 
         self._empty_lbl = QLabel("暂未加载字幕。\n可拖入视频或 .srt/.ass/.vtt 字幕，\n或点击上方「搜/下字幕」联网搜索下载。")
@@ -660,7 +849,16 @@ class TranscriptSidebar(QFrame):
         self._manual_scroll_until = time.monotonic() + 4.5
 
     def _on_search_changed(self, text: str) -> None:
+        self._list_view.clear_selection()
         self._model.set_filter(text)
+
+    def clear_word_selection(self) -> None:
+        """Clear the multi-word drag selection highlight."""
+        self._list_view.clear_selection()
+
+    def is_word_selecting(self) -> bool:
+        """Return whether a multi-word drag selection is in progress in the transcript."""
+        return self._list_view.is_word_selecting()
 
     def _on_track_combo_changed(self, idx: int) -> None:
         if self._updating_combo or idx < 0:
@@ -687,6 +885,7 @@ class TranscriptSidebar(QFrame):
 
     def set_cues(self, cues: list[SubtitleCue], status_text: str) -> None:
         self._status_lbl.setText(status_text)
+        self._list_view.clear_selection()
         self._delegate.invalidate_cache()
         self._model.set_cues(cues)
         has_cues = len(cues) > 0
