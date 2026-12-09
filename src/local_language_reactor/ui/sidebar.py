@@ -22,7 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from local_language_reactor.dictionary.tokenizer import tokenize_text
+from local_language_reactor.dictionary.tokenizer import (
+    phrase_span_runs,
+    saved_phrase_parts,
+    tokenize_text,
+)
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 
 
@@ -131,6 +135,7 @@ class CueItemDelegate(QStyledItemDelegate):
         self._font_family = "Segoe UI"
         self._show_cn = False
         self._saved_words: set[str] = set()
+        self._saved_phrase_parts: list[tuple[str, ...]] = []
         self._hovered_row = -1
         self._hovered_word_idx = -1
         self._selection_row = -1
@@ -146,6 +151,7 @@ class CueItemDelegate(QStyledItemDelegate):
         self._font_family = font_family
         self._show_cn = show_cn
         self._saved_words = saved_words
+        self._saved_phrase_parts = saved_phrase_parts(saved_words)
 
     def set_hovered_token(self, row: int, word_idx: int) -> None:
         self._hovered_row = row
@@ -233,6 +239,43 @@ class CueItemDelegate(QStyledItemDelegate):
         cue_idx, cue, cn_text, _ = data
         return self._compute_layout(cue_idx, cue, cn_text, width)
 
+    def saved_underline_segments(self, layout: RowLayout) -> list[tuple[int, int, int]]:
+        """Return ``(x1, x2, y)`` underline runs for saved words and phrases.
+
+        All words of a saved phrase on the same visual line are joined into a single
+        run so the underline is continuous across spaces and punctuation instead of
+        being drawn separately under each word.
+        """
+        word_box_indices = [i for i, wb in enumerate(layout.word_boxes) if wb.is_word]
+        runs = phrase_span_runs(
+            [layout.word_boxes[i].normalized for i in word_box_indices],
+            self._saved_phrase_parts,
+        )
+        segments: list[tuple[int, int, int]] = []
+        phrase_box_indices: set[int] = set()
+
+        for run in runs:
+            boxes = [layout.word_boxes[word_box_indices[i]] for i in run]
+            phrase_box_indices.update(word_box_indices[i] for i in run)
+            # A phrase may wrap: keep one joined segment per visual text line.
+            lines: dict[int, list[int]] = {}
+            for wb in boxes:
+                rect = wb.rect
+                bounds = lines.get(rect.top())
+                if bounds is None:
+                    lines[rect.top()] = [rect.left(), rect.right(), rect.bottom() - 1]
+                else:
+                    bounds[0] = min(bounds[0], rect.left())
+                    bounds[1] = max(bounds[1], rect.right())
+            segments.extend((left, right, y) for left, right, y in lines.values())
+
+        for idx, wb in enumerate(layout.word_boxes):
+            if not wb.is_word or idx in phrase_box_indices:
+                continue
+            if wb.normalized in self._saved_words:
+                segments.append((wb.rect.left() + 1, wb.rect.right() - 1, wb.rect.bottom() - 1))
+        return segments
+
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         width = max(220, option.rect.width() or 320)
         layout = self.get_layout_for_index(index, width)
@@ -293,9 +336,15 @@ class CueItemDelegate(QStyledItemDelegate):
             painter.setPen(QColor("#7dd3fc") if (is_selected_word or is_hov_word) else QColor("#f1f5f9"))
             painter.drawText(r, Qt.AlignmentFlag.AlignCenter if wb.is_word else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, wb.text)
 
-            if wb.is_word and wb.normalized in self._saved_words:
-                painter.setPen(QPen(QColor(250, 204, 21, 200), 1.5))
-                painter.drawLine(r.left() + 2, r.bottom() - 1, r.right() - 2, r.bottom() - 1)
+        # Saved-vocabulary underlines are painted last, as continuous runs, so a saved
+        # phrase reads as one line and hover/selection backgrounds cannot cover it.
+        underline_segments = self.saved_underline_segments(layout)
+        if underline_segments:
+            painter.setPen(QPen(QColor(250, 204, 21, 200), 1.5))
+            for x1, x2, y in underline_segments:
+                painter.drawLine(
+                    origin.x() + x1, origin.y() + y, origin.x() + x2, origin.y() + y
+                )
 
         # Chinese translation line
         if layout.cn_text and not layout.cn_rect.isEmpty():

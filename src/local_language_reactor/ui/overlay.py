@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QMouseEvent
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -17,7 +17,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from local_language_reactor.dictionary.tokenizer import tokenize_text
+from local_language_reactor.dictionary.tokenizer import (
+    phrase_span_runs,
+    saved_phrase_parts,
+    tokenize_text,
+)
 from local_language_reactor.ui import enable_mouse_tracking
 
 
@@ -160,12 +164,12 @@ class WordTokenLabel(QLabel):
         else:
             bg = "transparent"
             color = "#ffffff"
-        # Always reserve the underline border space (transparent when unsaved) so toggling a
-        # saved word never changes this token's size hint and the subtitle card stays put.
-        underline = "2px solid rgba(250, 204, 21, 0.85)" if self._saved else "2px solid transparent"
+        # The saved underline itself is painted by PhraseUnderlineLayer, which sits on top
+        # of the tokens and can span the gaps/punctuation between a phrase's words. No
+        # border is reserved here, so toggling a saved word never changes its size hint.
         self.setStyleSheet(
-            "QLabel { background-color: %s; color: %s; border-radius: 4px; padding: 0px 1px; margin: 0px;"
-            " border-bottom: %s; }" % (bg, color, underline)
+            "QLabel { background-color: %s; color: %s; border-radius: 4px; padding: 0px 1px; margin: 0px; }"
+            % (bg, color)
         )
 
     def enterEvent(self, event: QEvent) -> None:
@@ -200,6 +204,35 @@ class WordTokenLabel(QLabel):
         super().mouseReleaseEvent(event)
 
 
+class PhraseUnderlineLayer(QWidget):
+    """Transparent layer that paints connected underlines above the subtitle tokens.
+
+    Drawing in a sibling layer (instead of a per-token border) is what keeps a saved
+    phrase's underline continuous across word gaps, punctuation, and wrapped lines.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._segments: list[tuple[int, int, int]] = []
+
+    def set_segments(self, segments: list[tuple[int, int, int]]) -> None:
+        self._segments = segments
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if not self._segments:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(250, 204, 21, 220), 2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        for x1, x2, y in self._segments:
+            painter.drawLine(x1, y, x2, y)
+
+
 class SubtitleOverlay(QFrame):
     """Draggable floating subtitle card centered over video with hover action bar and tokenized words."""
 
@@ -220,6 +253,7 @@ class SubtitleOverlay(QFrame):
         self.hide()
 
         self._saved_words: set[str] = set()
+        self._saved_phrase_parts: list[tuple[str, ...]] = []
         self._active_word_widget: WordTokenLabel | None = None
         self._word_widgets: list[WordTokenLabel] = []
         self._punct_widgets: list[QLabel] = []
@@ -340,6 +374,9 @@ class SubtitleOverlay(QFrame):
         self._flow.setContentsMargins(0, 0, 0, 0)
         box_lay.addWidget(self._en_container, 0, Qt.AlignmentFlag.AlignCenter)
 
+        self._underline_layer = PhraseUnderlineLayer(self._en_container)
+        self._underline_layer.show()
+
         self._cn_lbl = QLabel()
         self._cn_lbl.setObjectName("subCn")
         self._cn_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -445,8 +482,62 @@ class SubtitleOverlay(QFrame):
 
     def set_saved_words(self, words: set[str]) -> None:
         self._saved_words = words
-        for lbl in self._word_widgets:
-            lbl.set_saved(lbl.word in words)
+        self._saved_phrase_parts = saved_phrase_parts(words)
+        self._apply_saved_marks()
+
+    def _apply_saved_marks(self) -> None:
+        """Underline saved words and every word covered by a saved phrase.
+
+        Vocabulary keys can be multi-word phrases (e.g. "a little bit"). Those keys
+        never equal a single token's normalized form, so phrase matches are resolved
+        against the rendered word sequence and all covered tokens are marked.
+        """
+        runs = phrase_span_runs([lbl.word for lbl in self._word_widgets], self._saved_phrase_parts)
+        phrase_marks = {idx for run in runs for idx in run}
+        for idx, lbl in enumerate(self._word_widgets):
+            try:
+                lbl.set_saved(lbl.word in self._saved_words or idx in phrase_marks)
+            except RuntimeError:
+                pass
+        self._refresh_saved_underlines()
+
+    def _refresh_saved_underlines(self) -> None:
+        """Recompute underline segments, connecting all words of a saved phrase."""
+        layer = getattr(self, "_underline_layer", None)
+        if layer is None:
+            return
+        container = self._en_container
+        runs = phrase_span_runs([lbl.word for lbl in self._word_widgets], self._saved_phrase_parts)
+        phrase_marks = {idx for run in runs for idx in run}
+        segments: list[tuple[int, int, int]] = []
+
+        for run in runs:
+            # A phrase may wrap over several flow lines: draw one joined segment per line.
+            lines: dict[int, list[int]] = {}
+            for idx in run:
+                lbl = self._word_widgets[idx]
+                origin = lbl.mapTo(container, QPoint(0, 0))
+                bottom = origin.y() + lbl.height()
+                left, right = origin.x(), origin.x() + lbl.width()
+                bounds = lines.get(bottom)
+                if bounds is None:
+                    lines[bottom] = [left, right]
+                else:
+                    bounds[0] = min(bounds[0], left)
+                    bounds[1] = max(bounds[1], right)
+            segments.extend((left, right, bottom - 1) for bottom, (left, right) in lines.items())
+
+        for idx, lbl in enumerate(self._word_widgets):
+            if idx in phrase_marks or lbl.word not in self._saved_words:
+                continue
+            origin = lbl.mapTo(container, QPoint(0, 0))
+            segments.append(
+                (origin.x() + 1, origin.x() + lbl.width() - 1, origin.y() + lbl.height() - 1)
+            )
+
+        layer.setGeometry(container.rect())
+        layer.raise_()
+        layer.set_segments(segments)
 
     def clear_active_word(self, include_phrase: bool = True) -> None:
         if self._active_word_widget is not None:
@@ -576,7 +667,6 @@ class SubtitleOverlay(QFrame):
 
             word_lbl = WordTokenLabel(tok.value, tok.normalized, text, self._en_container)
             word_lbl.setFont(en_font)
-            word_lbl.set_saved(tok.normalized in self._saved_words)
             word_lbl.hovered.connect(self._on_word_hovered)
             word_lbl.left.connect(self._on_word_left)
             word_lbl.pressed.connect(self._on_word_pressed)
@@ -618,6 +708,8 @@ class SubtitleOverlay(QFrame):
 
         enable_mouse_tracking(self._en_container)
         self._flow.invalidate()
+        # Apply saved-word/phrase underlines once every token of the cue exists.
+        self._apply_saved_marks()
 
     def _on_word_hovered(self, lbl: WordTokenLabel) -> None:
         if self._phrase_selecting:
@@ -801,6 +893,7 @@ class SubtitleOverlay(QFrame):
         en_h = max(20, self._flow.heightForWidth(desired_inner_w))
         self._en_container.setFixedSize(desired_inner_w, en_h)
         self._flow.activate()
+        self._refresh_saved_underlines()
 
         if self._cn_lbl.isVisible():
             self._cn_lbl.setMaximumWidth(desired_inner_w)

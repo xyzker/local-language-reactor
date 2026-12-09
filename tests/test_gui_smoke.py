@@ -558,6 +558,21 @@ def test_multi_word_phrase_selection_lookup_and_sidebar(tmp_path, monkeypatch):
     assert "a little bit" in win.saved_words
     assert any(v["word"] == "a little bit" for v in win.vocab_list)
 
+    # Saving a phrase must underline every word it covers, exactly like a saved word.
+    phrase_labels = overlay._word_widgets[:3]
+    assert [lbl.display_word for lbl in phrase_labels] == ["A", "little", "bit"]
+    assert all(lbl._saved for lbl in phrase_labels)
+    assert overlay._word_widgets[3]._saved is False  # "of" is outside the phrase
+
+    # ...and the underline is one connected run spanning the whole phrase.
+    container = overlay._en_container
+    first_pos = phrase_labels[0].mapTo(container, QPoint(0, 0))
+    last_pos = phrase_labels[-1].mapTo(container, QPoint(0, 0))
+    assert any(
+        x1 <= first_pos.x() and x2 >= last_pos.x() + phrase_labels[-1].width()
+        for x1, x2, _y in overlay._underline_layer._segments
+    )
+
     # A phrase card dismisses like a hovered word card: once the pointer leaves the
     # selected words the hover-hide timer closes the card and clears the highlight.
     win._on_word_left()
@@ -577,6 +592,16 @@ def test_multi_word_phrase_selection_lookup_and_sidebar(tmp_path, monkeypatch):
     assert layout is not None
     word_indices = [i for i, wb in enumerate(layout.word_boxes) if wb.is_word]
     assert len(word_indices) >= 3
+
+    # The transcript delegate joins the saved phrase into one continuous underline run.
+    segments = view._delegate.saved_underline_segments(layout)
+    phrase_boxes = [layout.word_boxes[i] for i in word_indices[:3]]
+    assert any(
+        x1 <= phrase_boxes[0].rect.left()
+        and x2 >= phrase_boxes[-1].rect.right()
+        and y == phrase_boxes[0].rect.bottom() - 1
+        for x1, x2, y in segments
+    )
 
     captured: list[str] = []
     view.phrase_selected.connect(lambda phrase, _context, _rect: captured.append(phrase))
