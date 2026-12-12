@@ -10,7 +10,16 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QCursor, QDragEnterEvent, QDropEvent, QHoverEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QCursor,
+    QDragEnterEvent,
+    QDropEvent,
+    QHoverEvent,
+    QKeyEvent,
+    QMouseEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -57,6 +66,7 @@ from local_language_reactor.subtitles.parser import (
 )
 from local_language_reactor.ui import enable_mouse_tracking, load_app_icon
 from local_language_reactor.ui.overlay import SubtitleOverlay
+from local_language_reactor.ui.seek_hint import SeekTimeHint
 from local_language_reactor.ui.settings_dialog import SettingsVocabDialog
 from local_language_reactor.ui.sidebar import TranscriptSidebar, format_timestamp
 from local_language_reactor.ui.subtitle_dialog import SubtitleStudioDialog
@@ -164,6 +174,9 @@ def format_audio_track_label(track: dict, index: int) -> str:
 class SeekSlider(QSlider):
     """Playback progress slider supporting click-to-jump anywhere along the bar and dragging."""
 
+    hover_position_changed = Signal(int, QPoint)  # hovered milliseconds, cursor in slider coords
+    hover_left = Signal()
+
     def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal, parent: QWidget | None = None) -> None:
         super().__init__(orientation, parent)
         self._click_seeking = False
@@ -218,6 +231,9 @@ class SeekSlider(QSlider):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self.maximum() > self.minimum():
+            pos = event.position().toPoint()
+            self.hover_position_changed.emit(self._value_from_pos(pos), pos)
         if self._click_seeking:
             target = self._value_from_pos(event.position().toPoint())
             self.setValue(target)
@@ -234,6 +250,10 @@ class SeekSlider(QSlider):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.hover_left.emit()
+        super().leaveEvent(event)
 
 
 class BrightnessSlider(QSlider):
@@ -467,6 +487,8 @@ class MainWindow(QMainWindow):
         self._is_closing = False
         self._slider_dragging = False
         self._is_fullscreen = False
+        # Seek-bar hover timestamp hint (pure UI, no media decoding).
+        self._seek_hint_pos = QPoint()
         self._was_maximized_before_fs = False
         self._fs_sidebar_visible = False
         self._fs_cursor_hidden = False
@@ -582,6 +604,9 @@ class MainWindow(QMainWindow):
         seek_row.addWidget(self._seek_slider, 1)
         seek_row.addWidget(self._time_lbl)
         self._ctrl_lay.addLayout(seek_row)
+
+        # Floating timestamp bubble shown while hovering the seek bar.
+        self._seek_hint = SeekTimeHint(self)
 
         # Buttons row
         self._btn_row_widget = QWidget()
@@ -893,6 +918,8 @@ class MainWindow(QMainWindow):
         self._seek_slider.sliderPressed.connect(self._on_seek_pressed)
         self._seek_slider.sliderReleased.connect(self._on_seek_released)
         self._seek_slider.sliderMoved.connect(self._on_seek_moved)
+        self._seek_slider.hover_position_changed.connect(self._on_seek_hover)
+        self._seek_slider.hover_left.connect(self._on_seek_hover_left)
 
         self._btn_open.clicked.connect(self._browse_open_video)
         self._btn_sub_search.clicked.connect(lambda: self.open_subtitle_studio(0))
@@ -986,6 +1013,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{vp.name} - {APP_NAME}")
         self._stage.set_has_video(True)
         self._hide_tooltip(resume=False)
+
+        # Hide any hover timestamp from the previous video.
+        self._seek_hint.hide()
 
         self._tracks = []
         self._current_track_idx = -1
@@ -1498,6 +1528,27 @@ class MainWindow(QMainWindow):
         if self._is_fullscreen:
             self._fs_ctrl_hide_timer.start(FULLSCREEN_CTRL_HIDE_DELAY_MS)
             self._reset_fs_cursor_hide_timer()
+
+    # -------------------- Seek-bar hover timestamp --------------------
+    def _seek_hint_screen_bounds(self) -> QRect:
+        screen = self._seek_slider.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return QRect(0, 0, 1280, 720)
+        return screen.availableGeometry()
+
+    def _on_seek_hover(self, ms: int, pos: QPoint) -> None:
+        if not self._video_path or self._video_duration_ms <= 0:
+            self._seek_hint.hide()
+            return
+        ms = max(0, min(int(ms), self._video_duration_ms))
+        self._seek_hint_pos = QPoint(pos)
+        self._seek_hint.update_time(format_timestamp(ms))
+        self._seek_hint.show_near(
+            self._seek_slider.mapToGlobal(self._seek_hint_pos), self._seek_hint_screen_bounds()
+        )
+
+    def _on_seek_hover_left(self) -> None:
+        self._seek_hint.hide()
 
     def _on_speed_changed(self) -> None:
         spd = float(self._speed_combo.currentData() or 1.0)
@@ -2381,6 +2432,7 @@ class MainWindow(QMainWindow):
             return
         self._last_fs_mouse_global_pos = QCursor.pos()
         self._ctrl_bar.hide()
+        self._seek_hint.hide()
 
     def _on_fs_cursor_hide_timeout(self) -> None:
         if not self._is_fullscreen or self._is_closing or not self.isActiveWindow():
@@ -2612,9 +2664,30 @@ class MainWindow(QMainWindow):
 
         return super().eventFilter(obj, event)
 
+    def changeEvent(self, event) -> None:
+        # A custom ToolTip window is not auto-hidden by Qt when the app loses focus.
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._hide_seek_hint_safely()
+        super().changeEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._hide_seek_hint_safely()
+        super().hideEvent(event)
+
+    def _hide_seek_hint_safely(self) -> None:
+        hint = getattr(self, "_seek_hint", None)
+        if hint is None:
+            return
+        try:
+            hint.hide()
+        except RuntimeError:
+            # Qt may already have deleted the tooltip during window teardown.
+            pass
+
     def closeEvent(self, event) -> None:
         self._is_closing = True
         self._brightness_popup.hide()
+        self._hide_seek_hint_safely()
         self._startup_video_timer.stop()
         self._hover_intent_timer.stop()
         self._hide_tooltip_timer.stop()

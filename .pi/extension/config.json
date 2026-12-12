@@ -1,0 +1,10 @@
+   {
+     "permission": {
+       "*": "allow",
+       "write": "allow",
+       "edit": "allow",
+       "bash": {
+         "*": "allow"
+       }
+     }
+   }
