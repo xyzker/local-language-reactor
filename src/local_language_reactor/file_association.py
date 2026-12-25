@@ -265,7 +265,11 @@ def _apply_registration(reg, assoc: AssociationSpec) -> None:
 
     # ProgID describing how to launch one video file.
     _set_value(reg, hive, PROGID_KEY, "", VIDEO_TYPE_LABEL, sz)
-    _set_value(reg, hive, PROGID_KEY, "DefaultIcon", assoc.icon, sz)
+    # Explorer reads the file icon from the DefaultIcon *subkey*'s default
+    # value. A value named "DefaultIcon" on the ProgID key itself is ignored,
+    # which made Explorer fall back to the icon of pythonw.exe.
+    _set_value(reg, hive, rf"{PROGID_KEY}\DefaultIcon", "", assoc.icon, sz)
+    _delete_value(reg, hive, PROGID_KEY, "DefaultIcon")  # legacy misplaced value
     _set_value(reg, hive, rf"{PROGID_KEY}\shell\open\command", "", assoc.command, sz)
     _set_value(reg, hive, rf"{PROGID_KEY}\Application", "ApplicationName", APP_NAME, sz)
     _set_value(reg, hive, rf"{PROGID_KEY}\Application", "ApplicationIcon", assoc.icon, sz)
@@ -297,7 +301,7 @@ def _registration_present(reg, assoc: AssociationSpec) -> bool:
         return False
     if not _value_matches(reg, hive, CAPABILITIES_KEY, "ApplicationIcon", assoc.icon):
         return False
-    if not _value_matches(reg, hive, PROGID_KEY, "DefaultIcon", assoc.icon):
+    if not _value_matches(reg, hive, rf"{PROGID_KEY}\DefaultIcon", "", assoc.icon):
         return False
     if not _value_matches(reg, hive, rf"{PROGID_KEY}\shell\open\command", "", assoc.command):
         return False

@@ -199,7 +199,9 @@ def test_register_writes_progid_openwith_context_menu_and_capabilities(associati
 
     # ProgID open command + icon.
     assert reg.value(fa.PROGID_KEY, "")[0] == fa.VIDEO_TYPE_LABEL
-    assert reg.value(fa.PROGID_KEY, "DefaultIcon")[0] == f"{env['icon']},0"
+    # Explorer only honours DefaultIcon as a subkey with a default value.
+    assert reg.value(rf"{fa.PROGID_KEY}\DefaultIcon", "")[0] == f"{env['icon']},0"
+    assert reg.value(fa.PROGID_KEY, "DefaultIcon") is None
     assert reg.value(rf"{fa.PROGID_KEY}\shell\open\command", "")[0] == command
     assert reg.value(fa.CAPABILITIES_KEY, "ApplicationName")[0] == APP_NAME
     assert reg.value(fa.REGISTERED_APPLICATIONS_KEY, fa.REGISTERED_APP_NAME)[0] == fa.CAPABILITIES_KEY
@@ -263,6 +265,19 @@ def test_register_heals_missing_openwith_entry(association_env) -> None:
     reg.delete_value(rf"Software\Classes\.mp4\OpenWithProgids", fa.PROGID)
     assert _register(env) == fa.STATE_REGISTERED
     assert reg.value(rf"Software\Classes\.mp4\OpenWithProgids", fa.PROGID) is not None
+
+
+def test_register_heals_legacy_defaulticon_value(association_env) -> None:
+    env = association_env
+    reg: FakeWinreg = env["reg"]
+    # Older builds wrote DefaultIcon as a value on the ProgID key; Explorer
+    # ignored it and showed pythonw.exe's icon instead. Registration must
+    # notice this and rewrite the proper DefaultIcon subkey.
+    reg.set_value(fa.PROGID_KEY, "DefaultIcon", f"{env['icon']},0")
+
+    assert _register(env) == fa.STATE_REGISTERED
+    assert reg.value(rf"{fa.PROGID_KEY}\DefaultIcon", "")[0] == f"{env['icon']},0"
+    assert reg.value(fa.PROGID_KEY, "DefaultIcon") is None
 
 
 def test_unregister_removes_only_our_entries(association_env) -> None:
