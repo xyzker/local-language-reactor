@@ -296,13 +296,20 @@ def test_japanese_subtitle_search_filter_and_labels():
 
 def test_settings_learning_language_roundtrip(tmp_path):
     store = LocalStore(data_dir=tmp_path)
-    settings = AppSettings(learning_language="ja", whisper_model="medium", whisper_device="cpu")
+    settings = AppSettings(
+        learning_language="ja",
+        whisper_language="ja",
+        whisper_model="medium",
+        whisper_device="cpu",
+    )
     store.save_settings(settings)
     loaded = store.load_settings()
     assert loaded.learning_language == "ja"
+    assert loaded.whisper_language == "ja"
     assert loaded.whisper_model == "medium"
     assert loaded.whisper_device == "cpu"
     assert AppSettings.from_dict({"learning_language": "bogus"}).learning_language == "auto"
+    assert AppSettings.from_dict({"whisper_language": "bogus"}).whisper_language == "auto"
 
 
 # -------------------- Subtitle generation (faster-whisper wrapper) --------------------
@@ -621,6 +628,34 @@ def test_gui_subtitle_studio_has_generation_tab_and_loads_generated_track(tmp_pa
         assert win._tracks[-1].source == "generated"
         assert win._tracks[-1].title.startswith("Whisper ·")
         assert win._subtitle_lang == "ja"
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_generation_language_choice_is_remembered(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _make_app()
+    from local_language_reactor.ui.main_window import MainWindow
+
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    try:
+        win.open_subtitle_studio(3)
+        dlg = win._sub_dialog
+        dlg._gen_lang_combo.setCurrentIndex(dlg._gen_lang_combo.findData("ja"))
+        app.processEvents()
+        assert win.settings.whisper_language == "ja"
+        assert win.store.load_settings().whisper_language == "ja"
+
+        dlg.close()
+        win._sub_dialog = None
+        win.open_subtitle_studio(3)
+        reopened = win._sub_dialog
+        assert reopened is not None
+        assert reopened._gen_lang_combo.currentData() == "ja"
+        reopened.close()
     finally:
         win.close()
         app.processEvents()

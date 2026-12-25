@@ -159,6 +159,7 @@ class AppSettings:
     # 学习语言（原文字幕）："auto" 自动检测 | "en" 英语 | "ja" 日语
     learning_language: str = "auto"
     # 本地 Whisper 字幕生成默认值（faster-whisper）
+    whisper_language: str = "auto"  # "auto" | "en" | "ja"
     whisper_model: str = "small"
     whisper_device: str = "auto"  # "auto" | "cuda" | "cpu"
     show_sidebar: bool = True
@@ -190,6 +191,9 @@ class AppSettings:
             if f_name == "subtitle_position":
                 kwargs[f_name] = normalize_subtitle_position(val)
             elif f_name == "learning_language":
+                lang = str(val or "auto").strip().lower()
+                kwargs[f_name] = lang if lang in ("auto", "en", "ja") else "auto"
+            elif f_name == "whisper_language":
                 lang = str(val or "auto").strip().lower()
                 kwargs[f_name] = lang if lang in ("auto", "en", "ja") else "auto"
             elif f_name == "whisper_device":

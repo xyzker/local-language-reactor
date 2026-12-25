@@ -997,6 +997,12 @@ class SubtitleStudioDialog(QDialog):
         self._gen_lang_combo.addItem("自动检测（英语 / 日语）", "auto")
         self._gen_lang_combo.addItem("日语 (日本語)", "ja")
         self._gen_lang_combo.addItem("英语 (English)", "en")
+        current_lang = self._settings.whisper_language or "auto"
+        lang_idx = self._gen_lang_combo.findData(current_lang)
+        self._gen_lang_combo.setCurrentIndex(
+            lang_idx if lang_idx >= 0 else self._gen_lang_combo.findData("auto")
+        )
+        self._gen_lang_combo.currentIndexChanged.connect(self._on_gen_language_changed)
 
         self._gen_model_combo = QComboBox()
         model_labels = {
@@ -1077,6 +1083,13 @@ class SubtitleStudioDialog(QDialog):
         lay.addStretch(1)
         return tab
 
+    def _on_gen_language_changed(self, _index: int) -> None:
+        """Remember the recognition language as soon as the user changes it."""
+        language = str(self._gen_lang_combo.currentData() or "auto")
+        self._settings.whisper_language = language
+        self._update_gen_output_hint()
+        self.generation_settings_changed.emit(self._settings)
+
     def _update_gen_output_hint(self) -> None:
         hint = getattr(self, "_gen_output_hint", None)
         if hint is None:
@@ -1109,6 +1122,7 @@ class SubtitleStudioDialog(QDialog):
         output_dir = Path(vp).parent if save_next else self._download_fallback_dir
 
         # Remember last used generation choices in the shared AppSettings.
+        self._settings.whisper_language = language
         self._settings.whisper_model = model_size
         self._settings.whisper_device = device
         self.generation_settings_changed.emit(self._settings)

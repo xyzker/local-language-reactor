@@ -2665,8 +2665,11 @@ class MainWindow(QMainWindow):
         self._maybe_enable_bilingual_cn()
 
     def _on_generation_settings_changed(self, updated) -> None:
+        language = getattr(updated, "whisper_language", "") or ""
         model = getattr(updated, "whisper_model", "") or ""
         device = getattr(updated, "whisper_device", "") or ""
+        if language:
+            self.settings.whisper_language = language
         if model:
             self.settings.whisper_model = model
         if device:
