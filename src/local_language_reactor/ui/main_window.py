@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
+    QColor,
     QCursor,
     QDragEnterEvent,
     QDropEvent,
     QHoverEvent,
+    QImage,
     QKeyEvent,
     QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -43,14 +50,21 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor import file_association, taskbar
+from local_language_reactor.audio.cover import extract_album_art
+from local_language_reactor.audio.cover_download import download_album_cover
 from local_language_reactor.audio.speaker import PronunciationPlayer
+from local_language_reactor.audio.tags import read_audio_tags
 from local_language_reactor.config import (
     APP_NAME,
+    AUDIO_EXTENSIONS,
+    MEDIA_EXTENSIONS,
     VIDEO_EXTENSIONS,
     AppSettings,
     LocalStore,
     VideoPlaybackState,
     get_font_family,
+    is_audio_path,
+    is_media_path,
     normalize_video_key,
 )
 from local_language_reactor.dictionary.japanese import detect_text_language
@@ -60,8 +74,10 @@ from local_language_reactor.player.controller import find_cue_index_at, find_nav
 from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone_cues, shift_cues
 from local_language_reactor.subtitles.extract import extract_mkv_text_subtitles
+from local_language_reactor.subtitles.lyrics import load_lrc_metadata
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 from local_language_reactor.subtitles.parser import (
+    LYRIC_EXTENSIONS,
     SUBTITLE_EXTENSIONS,
     bilingual_cue_ratio,
     detect_language_from_cues,
@@ -314,30 +330,193 @@ class BrightnessPopup(QFrame):
         self._value_lbl.setText(f"{clamped:+d}" if clamped else "0")
 
 
+class AlbumCoverWidget(QWidget):
+    """Rounded, aspect-preserving album cover painter for the music backdrop."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pixmap = QPixmap()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFixedSize(280, 280)
+        self.hide()
+
+    def has_image(self) -> bool:
+        return not self._pixmap.isNull()
+
+    def set_image(self, image: QImage | None) -> None:
+        if image is None or image.isNull():
+            self._pixmap = QPixmap()
+            self.hide()
+            self.update()
+            return
+        self._pixmap = QPixmap.fromImage(image)
+        self.show()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if self._pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        rect = QRectF(self.rect().adjusted(1, 1, -1, -1))
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 18, 18)
+        painter.setClipPath(clip)
+        painter.fillRect(self.rect(), QColor(15, 23, 42, 190))
+
+        scaled = self._pixmap.scaled(
+            self.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        x = (self.width() - scaled.width()) // 2
+        y = (self.height() - scaled.height()) // 2
+        painter.drawPixmap(x, y, scaled)
+
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(255, 255, 255, 52), 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 18, 18)
+        painter.end()
+
+
+class MusicBackdrop(QFrame):
+    """Ambient music-only stage background shown while playing audio files."""
+
+    cover_download_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("musicBackdrop")
+        self.setStyleSheet(
+            "QFrame#musicBackdrop {"
+            " background: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
+            " stop:0 #0f172a, stop:0.48 #111827, stop:1 #042f2e);"
+            " border: none; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(32, 32, 32, 32)
+        lay.setSpacing(10)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._cover_widget = AlbumCoverWidget(self)
+
+        self._icon = QLabel("♪", self)
+        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon.setStyleSheet("color: rgba(56, 189, 248, 0.72); font-size: 86px; font-weight: 700; background: transparent;")
+
+        self._title = QLabel("音乐模式", self)
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title.setWordWrap(True)
+        self._title.setStyleSheet("color: #f8fafc; font-size: 24px; font-weight: 700; background: transparent;")
+
+        self._artist = QLabel("", self)
+        self._artist.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._artist.setWordWrap(True)
+        self._artist.setStyleSheet("color: #7dd3fc; font-size: 15px; background: transparent;")
+        self._artist.hide()
+
+        self._hint = QLabel("歌词会以可交互字幕显示 · 可按 A / S / D 切换歌词句，或点击「🎵 歌词」联网下载同步歌词", self)
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setWordWrap(True)
+        self._hint.setStyleSheet("color: #94a3b8; font-size: 12px; background: transparent;")
+
+        for lbl in (self._icon, self._title, self._artist, self._hint):
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._btn_download_cover = QPushButton("⬇ 下载专辑封面", self)
+        self._btn_download_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_download_cover.setToolTip("从网易云音乐 / iTunes 搜索专辑封面并保存到歌曲目录")
+        self._btn_download_cover.setStyleSheet(
+            "QPushButton {"
+            " background-color: rgba(56, 189, 248, 0.14);"
+            " border: 1px solid rgba(56, 189, 248, 0.48);"
+            " border-radius: 8px; color: #bae6fd; font-size: 12.5px; padding: 6px 16px; }"
+            "QPushButton:hover { background-color: rgba(56, 189, 248, 0.26); color: #ffffff; }"
+            "QPushButton:pressed { background-color: rgba(14, 165, 233, 0.36); }"
+            "QPushButton:disabled { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35);"
+            " background-color: rgba(148, 163, 184, 0.10); }"
+        )
+        self._btn_download_cover.clicked.connect(self.cover_download_requested.emit)
+
+        lay.addWidget(self._cover_widget, 0, Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._icon)
+        lay.addWidget(self._title)
+        lay.addWidget(self._artist)
+        lay.addSpacing(8)
+        lay.addWidget(self._hint)
+        lay.addSpacing(4)
+        lay.addWidget(self._btn_download_cover, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def set_track(self, title: str, artist: str = "") -> None:
+        self._title.setText(title or "音乐模式")
+        self._artist.setText(artist or "")
+        self._artist.setVisible(bool(artist))
+
+    def set_cover_image(self, image: QImage | None) -> None:
+        has_cover = image is not None and not image.isNull()
+        self._cover_widget.set_image(image if has_cover else None)
+        self._icon.setVisible(not has_cover)
+        self._btn_download_cover.setVisible(not has_cover)
+        if not has_cover:
+            self.set_downloading(False)
+        else:
+            self._update_cover_size()
+
+    def set_downloading(self, downloading: bool) -> None:
+        self._btn_download_cover.setEnabled(not downloading)
+        self._btn_download_cover.setText("正在搜索专辑封面..." if downloading else "⬇ 下载专辑封面")
+
+    def has_cover(self) -> bool:
+        return self._cover_widget.has_image()
+
+    def _update_cover_size(self) -> None:
+        if not self._cover_widget.has_image():
+            return
+        w = max(1, self.width())
+        h = max(1, self.height())
+        if w <= 80 or h <= 80:
+            target = 280
+        else:
+            target = int(min(360, max(120, min(h * 0.42, w * 0.5))))
+        self._cover_widget.setFixedSize(target, target)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_cover_size()
+
+
 class VideoStage(QWidget):
-    """Container holding MpvVideoWidget and the floating SubtitleOverlay."""
+    """Container holding MpvVideoWidget/MusicBackdrop and the floating SubtitleOverlay."""
 
     resized = Signal()
     clicked = Signal(QPoint)
     double_clicked = Signal(QPoint)
+    cover_download_requested = Signal()
 
     def __init__(self, video_widget: MpvVideoWidget, overlay: SubtitleOverlay, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
         self.video_widget = video_widget
         self.overlay = overlay
+        self._audio_only = False
         self._left_press_pos: QPoint | None = None
         self._ignore_next_release = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(video_widget)
+        self._music_backdrop = MusicBackdrop(self)
+        self._music_backdrop.hide()
+        self._music_backdrop.cover_download_requested.connect(self.cover_download_requested.emit)
+        lay.addWidget(self._music_backdrop)
         overlay.setParent(self)
         overlay.raise_()
 
         self._empty_banner = QLabel(
-            "拖入本地视频文件（MP4 / MKV / AVI / MOV 等）开始播放\n"
-            "也可直接拖入 .srt / .ass / .vtt 字幕，或使用菜单「字幕 → 搜索并下载字幕」",
+            "拖入本地视频 / 音乐文件（MP4 / MKV / MP3 / FLAC 等）开始播放\n"
+            "也可直接拖入 .srt / .ass / .vtt 字幕或 .lrc 歌词，或使用菜单「字幕 → 搜索下载字幕 / 歌词」",
             self,
         )
         self._empty_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -349,8 +528,36 @@ class VideoStage(QWidget):
         self._empty_banner.adjustSize()
 
     def set_has_video(self, has_video: bool) -> None:
-        self._empty_banner.setVisible(not has_video)
+        self.set_has_media(has_video)
+
+    def set_has_media(self, has_media: bool) -> None:
+        self._empty_banner.setVisible(not has_media)
         self._center_empty_banner()
+
+    def set_media_mode(self, audio_only: bool, title: str = "", artist: str = "") -> None:
+        """Switch the stage between libmpv video rendering and the music backdrop."""
+        self._audio_only = bool(audio_only)
+        self._music_backdrop.set_track(title, artist)
+        self._music_backdrop.setVisible(self._audio_only)
+        self.video_widget.setVisible(not self._audio_only)
+        if not self._audio_only:
+            self.video_widget.update()
+        self.overlay.reposition()
+
+    def set_track_info(self, title: str, artist: str = "") -> None:
+        self._music_backdrop.set_track(title, artist)
+
+    def set_cover_image(self, image: QImage | None) -> None:
+        self._music_backdrop.set_cover_image(image)
+
+    def set_cover_downloading(self, downloading: bool) -> None:
+        self._music_backdrop.set_downloading(downloading)
+
+    def has_cover(self) -> bool:
+        return self._music_backdrop.has_cover()
+
+    def is_audio_mode(self) -> bool:
+        return self._audio_only
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -415,6 +622,8 @@ class MainWindow(QMainWindow):
     _dict_lookup_done = Signal(int, str, str, object)  # seq, word, display_word, WordEntry|None
     _line_tx_batch_done = Signal(list, dict)  # en_texts, {en_text: cn_text}
     _embedded_scan_done = Signal(str, list)  # video_path, list[SubtitleTrack]
+    _cover_art_ready = Signal(str, object)  # media_path, QImage|None
+    _cover_download_finished = Signal(str, object)  # media_path, result dict
 
     def __init__(self, initial_video: str = "") -> None:
         super().__init__()
@@ -439,6 +648,8 @@ class MainWindow(QMainWindow):
 
         # Playback & subtitle state
         self._video_path = ""
+        self._is_audio_only = False
+        self._cover_download_inflight = ""
         self._video_duration_ms = 0
         self._video_pos_ms = 0
         self._pending_resume_pos_ms = 0
@@ -542,6 +753,163 @@ class MainWindow(QMainWindow):
     def _open_startup_video(self, path: str) -> None:
         if not self._is_closing and not self._video_path and Path(path).is_file():
             self.open_video_file(path)
+
+    # -------------------- Music / Media Info --------------------
+    @staticmethod
+    def _split_media_stem(stem: str) -> tuple[str, str]:
+        """Best-effort ``(title, artist)`` split for filenames like ``Artist - Title``."""
+        clean = re.sub(r"^\s*\d{1,3}[\s._-]+", "", str(stem or "")).replace("_", " ").strip()
+        if " - " in clean:
+            artist, title = clean.split(" - ", 1)
+            if artist.strip() and title.strip():
+                return title.strip(), artist.strip()
+        return clean or str(stem or ""), ""
+
+    def _resolve_music_info(
+        self,
+        path: str | Path,
+        mpv_tags: dict[str, str] | None = None,
+    ) -> tuple[str, str, str]:
+        """Resolve ``(title, artist, album)`` from embedded tags, LRC tags, mpv, or filename."""
+        p = Path(path)
+        embedded = read_audio_tags(p)
+        lrc_meta: dict[str, str] = {}
+        lrc_path = p.with_suffix(".lrc")
+        if lrc_path.is_file():
+            lrc_meta = load_lrc_metadata(lrc_path)
+        stem_title, stem_artist = self._split_media_stem(p.stem)
+
+        title = embedded.get("title") or lrc_meta.get("ti") or lrc_meta.get("title") or ""
+        artist = embedded.get("artist") or lrc_meta.get("ar") or lrc_meta.get("artist") or ""
+        album = embedded.get("album") or lrc_meta.get("al") or lrc_meta.get("album") or ""
+
+        # libmpv/FFmpeg may mis-decode legacy-codepage WAV INFO tags as Big5/Latin-1.
+        # For WAV files our own RIFF parser (or filename fallback) is authoritative.
+        is_wav = p.suffix.lower() in (".wav", ".wave")
+        if not is_wav and isinstance(mpv_tags, dict):
+            title = title or str(mpv_tags.get("title") or "").strip()
+            artist = artist or str(
+                mpv_tags.get("artist") or mpv_tags.get("album_artist") or ""
+            ).strip()
+            album = album or str(mpv_tags.get("album") or "").strip()
+        return title or stem_title, artist or stem_artist, album
+
+    def _basic_music_info(self, path: str | Path) -> tuple[str, str]:
+        title, artist, _album = self._resolve_music_info(path, None)
+        return title, artist
+
+    def _current_media_tags(self) -> dict[str, str]:
+        """Merged metadata used to pre-fill lyric search (embedded tags + sidecar LRC tags)."""
+        if not self._video_path:
+            return {}
+        mpv_tags: dict[str, str] = {}
+        try:
+            mpv_tags = self._video_widget.get_metadata()
+        except Exception:
+            pass
+        title, artist, album = self._resolve_music_info(self._video_path, mpv_tags)
+        tags: dict[str, str] = {}
+        if title:
+            tags["title"] = title
+        if artist:
+            tags["artist"] = artist
+        if album:
+            tags["album"] = album
+        return tags
+
+    def _update_music_stage_info(self, path: str | Path) -> None:
+        if not self._is_audio_only:
+            return
+        mpv_tags: dict[str, str] = {}
+        try:
+            mpv_tags = self._video_widget.get_metadata()
+        except Exception:
+            pass
+        title, artist, _album = self._resolve_music_info(path, mpv_tags)
+        self._stage.set_track_info(title, artist)
+
+    def _start_cover_art_load(self, path: str) -> None:
+        """Extract embedded/sidecar album art in the background so opening music stays instant."""
+        def _worker() -> None:
+            image = None
+            try:
+                image = extract_album_art(path)
+            except Exception:
+                image = None
+            self._cover_art_ready.emit(path, image)
+
+        threading.Thread(target=_worker, name="cover-art", daemon=True).start()
+
+    def _on_cover_art_ready(self, path: str, image: object) -> None:
+        if not self._is_audio_only or not self._video_path:
+            return
+        if normalize_video_key(path) != normalize_video_key(self._video_path):
+            return
+        has_cover = isinstance(image, QImage) and not image.isNull()
+        if not has_cover and (self._stage.has_cover() or self._cover_download_inflight == path):
+            return
+        self._stage.set_cover_image(image if has_cover else None)
+        self._act_download_cover.setEnabled(self._is_audio_only and not has_cover)
+
+    def _download_album_cover(self) -> None:
+        if not self._is_audio_only or not self._video_path:
+            return
+        path = self._video_path
+        if self._cover_download_inflight == path:
+            return
+        mpv_tags: dict[str, str] = {}
+        try:
+            mpv_tags = self._video_widget.get_metadata()
+        except Exception:
+            pass
+        title, artist, album = self._resolve_music_info(path, mpv_tags)
+        if not title and not artist:
+            QMessageBox.information(self, "下载专辑封面", "无法识别当前歌曲名称，无法搜索专辑封面。")
+            return
+
+        self._cover_download_inflight = path
+        self._stage.set_cover_downloading(True)
+
+        def _worker() -> None:
+            try:
+                result = download_album_cover(
+                    title,
+                    artist,
+                    album,
+                    dest_dir=Path(path).parent,
+                    preferred_stem=Path(path).stem,
+                )
+                self._cover_download_finished.emit(
+                    path,
+                    {"ok": True, "path": str(result.path), "source": result.source},
+                )
+            except Exception as exc:
+                self._cover_download_finished.emit(path, {"ok": False, "error": str(exc)})
+
+        threading.Thread(target=_worker, name="cover-download", daemon=True).start()
+
+    def _on_cover_download_finished(self, path: str, info: object) -> None:
+        if not self._is_audio_only or not self._video_path:
+            return
+        if normalize_video_key(path) != normalize_video_key(self._video_path):
+            return
+        self._cover_download_inflight = ""
+        self._stage.set_cover_downloading(False)
+        payload = info if isinstance(info, dict) else {}
+        if not payload.get("ok"):
+            QMessageBox.warning(
+                self,
+                "下载专辑封面失败",
+                str(payload.get("error") or "未找到匹配的专辑封面"),
+            )
+            return
+        cover_path = str(payload.get("path") or "")
+        image = QImage(cover_path) if cover_path else QImage()
+        if image.isNull():
+            QMessageBox.warning(self, "下载专辑封面失败", "下载的封面图片无法读取。")
+            return
+        self._stage.set_cover_image(image)
+        self._act_download_cover.setEnabled(False)
 
     # -------------------- UI Construction --------------------
     def _build_ui(self) -> None:
@@ -654,9 +1022,14 @@ class MainWindow(QMainWindow):
 
         btn_row.addStretch(1)
 
-        self._btn_open = QPushButton("📂 打开视频")
-        self._btn_sub_search = QPushButton("🔍 搜索/加载字幕")
-        self._btn_sub_cal = QPushButton("⏱ 校准字幕")
+        self._btn_open = QPushButton("📂 打开")
+        self._btn_open.setToolTip("打开本地视频或音乐文件 (Ctrl+O)")
+        self._btn_sub_search = QPushButton("🔍 字幕")
+        self._btn_sub_search.setToolTip("搜索并下载在线字幕 (Ctrl+F)")
+        self._btn_lyrics = QPushButton("🎵 歌词")
+        self._btn_lyrics.setToolTip("搜索并下载同步歌词，直接作为字幕加载 (Ctrl+Shift+L)")
+        self._btn_sub_cal = QPushButton("⏱ 校准")
+        self._btn_sub_cal.setToolTip("字幕 / 歌词时间轴校准 (Ctrl+K)")
         self._btn_lr_toggle = QPushButton("LR 字幕: 开")
         self._btn_sidebar = QPushButton("◫ 侧边栏: 开")
         self._btn_sidebar.setToolTip("打开 / 关闭右侧字幕侧边栏 (快捷键: T)")
@@ -667,6 +1040,7 @@ class MainWindow(QMainWindow):
         for b in (
             self._btn_open,
             self._btn_sub_search,
+            self._btn_lyrics,
             self._btn_sub_cal,
             self._btn_lr_toggle,
             self._btn_sidebar,
@@ -764,7 +1138,7 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
 
         file_menu = mb.addMenu("文件(&F)")
-        act_open = QAction("打开视频文件...", self)
+        act_open = QAction("打开视频 / 音乐文件...", self)
         act_open.setShortcut("Ctrl+O")
         act_open.triggered.connect(self._browse_open_video)
         file_menu.addAction(act_open)
@@ -772,13 +1146,13 @@ class MainWindow(QMainWindow):
         self._recent_menu = file_menu.addMenu("最近播放")
         self._rebuild_recent_menu()
 
-        act_load_sub = QAction("加载本地字幕文件...", self)
+        act_load_sub = QAction("加载本地字幕 / 歌词文件...", self)
         act_load_sub.setShortcut("Ctrl+L")
         act_load_sub.triggered.connect(self._browse_open_subtitle)
         file_menu.addAction(act_load_sub)
         file_menu.addSeparator()
         act_default_player = QAction("设为默认播放器（文件关联）...", self)
-        act_default_player.setToolTip("注册为视频文件的打开方式与右键菜单项，并打开 Windows 默认应用设置")
+        act_default_player.setToolTip("注册为视频 / 音乐文件的打开方式与右键菜单项，并打开 Windows 默认应用设置")
         act_default_player.triggered.connect(self._set_default_player)
         file_menu.addAction(act_default_player)
         act_pin = QAction("固定到任务栏...", self)
@@ -811,6 +1185,12 @@ class MainWindow(QMainWindow):
         act_sub_generate.triggered.connect(lambda: self.open_subtitle_studio(3))
         sub_menu.addAction(act_sub_generate)
 
+        act_sub_lyrics = QAction("🎵 搜索并下载歌词（LRC）...", self)
+        act_sub_lyrics.setShortcut("Ctrl+Shift+L")
+        act_sub_lyrics.setToolTip("搜索同步歌词（网易云音乐 / LRCLIB），下载 .lrc 并直接作为字幕加载")
+        act_sub_lyrics.triggered.connect(lambda: self.open_subtitle_studio(4))
+        sub_menu.addAction(act_sub_lyrics)
+
         play_menu = mb.addMenu("播放(&P)")
         act_fix_audio = QAction("重新连接音频输出", self)
         act_fix_audio.setShortcut("Ctrl+Alt+A")
@@ -822,6 +1202,12 @@ class MainWindow(QMainWindow):
         act_reset_brightness.setToolTip("将画面亮度重置为 0，等同亮度面板中的「复位」")
         act_reset_brightness.triggered.connect(lambda _checked=False: self._brightness_slider.setValue(0))
         play_menu.addAction(act_reset_brightness)
+
+        self._act_download_cover = QAction("下载当前歌曲专辑封面...", self)
+        self._act_download_cover.setToolTip("从网易云音乐 / iTunes 搜索专辑封面并保存到歌曲目录")
+        self._act_download_cover.setEnabled(False)
+        self._act_download_cover.triggered.connect(self._download_album_cover)
+        play_menu.addAction(self._act_download_cover)
 
         play_menu.addSeparator()
         self._audio_menu = play_menu.addMenu("音轨")
@@ -878,20 +1264,20 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("设为默认播放器")
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText("已注册为视频播放器（右键菜单与「打开方式」均已可用）。")
+        box.setText("已注册为媒体播放器（右键菜单与「打开方式」均已可用）。")
         if default_count == total:
             informative = (
-                f"当前 {total} 个视频格式均已由 Local Language Reactor 默认打开。\n"
-                "现在可以在文件夹中直接双击视频文件播放。"
+                f"当前 {total} 个视频 / 音频格式均已由 Local Language Reactor 默认打开。\n"
+                "现在可以在文件夹中直接双击视频或音乐文件播放。"
             )
         else:
             informative = (
-                f"当前已设为默认：{default_count}/{total} 个视频格式。\n\n"
+                f"当前已设为默认：{default_count}/{total} 个视频 / 音频格式。\n\n"
                 "受 Windows 11 安全限制，程序不能静默修改默认播放器，需要在系统设置中确认：\n"
                 "1. 点击下方「打开默认应用设置」，进入 Local Language Reactor 的默认应用页面；\n"
-                "2. 在页面中点击「设为默认」（若没有该按钮，请逐个点击视频格式 → 选择 Local Language Reactor → 设为默认）；\n"
-                "3. 返回播放器，即可在文件夹中直接双击视频文件播放。\n\n"
-                "也可以不设默认：在文件夹中右键视频 →「打开方式」或「显示更多选项」→「用 Local Language Reactor 打开」。"
+                "2. 在页面中点击「设为默认」（若没有该按钮，请逐个点击视频 / 音频格式 → 选择 Local Language Reactor → 设为默认）；\n"
+                "3. 返回播放器，即可在文件夹中直接双击媒体文件播放。\n\n"
+                "也可以不设默认：在文件夹中右键文件 →「打开方式」或「显示更多选项」→「用 Local Language Reactor 打开」。"
             )
         box.setInformativeText(informative)
         box.setDetailedText(f"支持的扩展名：{exts_text}\n注册表 ProgID：{file_association.PROGID}")
@@ -966,6 +1352,9 @@ class MainWindow(QMainWindow):
         self._video_widget.mpv_sub_text_changed.connect(self._on_mpv_sub_fallback)
         self._stage.clicked.connect(self._on_stage_clicked)
         self._stage.double_clicked.connect(self._on_stage_double_clicked)
+        self._stage.cover_download_requested.connect(self._download_album_cover)
+        self._cover_art_ready.connect(self._on_cover_art_ready)
+        self._cover_download_finished.connect(self._on_cover_download_finished)
 
         # Control bar
         self._btn_play.clicked.connect(self._toggle_play_pause)
@@ -984,6 +1373,7 @@ class MainWindow(QMainWindow):
 
         self._btn_open.clicked.connect(self._browse_open_video)
         self._btn_sub_search.clicked.connect(lambda: self.open_subtitle_studio(0))
+        self._btn_lyrics.clicked.connect(lambda: self.open_subtitle_studio(4))
         self._btn_sub_cal.clicked.connect(lambda: self.open_subtitle_studio(2))
         self._btn_lr_toggle.clicked.connect(lambda: self._toggle_setting("enabled"))
         self._btn_sidebar.clicked.connect(self.toggle_sidebar)
@@ -1028,12 +1418,14 @@ class MainWindow(QMainWindow):
 
     # -------------------- Video & Subtitle Loading --------------------
     def _browse_open_video(self) -> None:
-        patterns = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
+        media_patterns = " ".join(f"*{ext}" for ext in MEDIA_EXTENSIONS)
+        video_patterns = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
+        audio_patterns = " ".join(f"*{ext}" for ext in AUDIO_EXTENSIONS)
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "打开本地视频文件",
+            "打开本地视频 / 音乐文件",
             self.settings.last_open_dir or "",
-            f"视频文件 ({patterns});;所有文件 (*.*)",
+            f"视频与音乐 ({media_patterns});;视频文件 ({video_patterns});;音乐文件 ({audio_patterns});;所有文件 (*.*)",
         )
         if path:
             self.open_video_file(path)
@@ -1042,9 +1434,9 @@ class MainWindow(QMainWindow):
         start_dir = str(Path(self._video_path).parent) if self._video_path else (self.settings.last_open_dir or "")
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "打开本地字幕文件",
+            "打开本地字幕 / 歌词文件",
             start_dir,
-            "字幕文件 (*.srt *.ass *.ssa *.vtt *.sub);;所有文件 (*.*)",
+            "字幕 / 歌词 (*.srt *.ass *.ssa *.vtt *.sub *.lrc);;所有文件 (*.*)",
         )
         if path:
             self.load_external_subtitle(path)
@@ -1055,13 +1447,16 @@ class MainWindow(QMainWindow):
     def open_video_file(self, path: str | Path) -> None:
         vp = Path(path)
         if not vp.is_file():
-            QMessageBox.warning(self, "文件不存在", f"找不到视频文件:\n{vp}")
+            QMessageBox.warning(self, "文件不存在", f"找不到媒体文件:\n{vp}")
             return
 
         if self._video_path:
             self._save_current_video_state(force=True)
 
         resolved = str(vp.resolve())
+        audio_only = is_audio_path(resolved)
+        self._is_audio_only = audio_only
+        self._cover_download_inflight = ""
         saved_state = self._playback_history.get(normalize_video_key(resolved))
         resume_pos_ms = self._compute_resume_position_ms(saved_state)
 
@@ -1072,8 +1467,17 @@ class MainWindow(QMainWindow):
         self.store.save_settings(self.settings)
         self._rebuild_recent_menu()
 
-        self.setWindowTitle(f"{vp.name} - {APP_NAME}")
-        self._stage.set_has_video(True)
+        title_prefix = "♪ " if audio_only else ""
+        self.setWindowTitle(f"{title_prefix}{vp.name} - {APP_NAME}")
+        self._stage.set_has_media(True)
+        self._stage.set_cover_image(None)
+        stage_title, stage_artist = self._basic_music_info(vp)
+        self._stage.set_media_mode(audio_only, stage_title, stage_artist)
+        if audio_only:
+            self._brightness_popup.hide()
+            self._start_cover_art_load(resolved)
+        self._btn_brightness.setEnabled(not audio_only)
+        self._act_download_cover.setEnabled(audio_only)
         self._hide_tooltip(resume=False)
 
         # Hide any hover timestamp from the previous video.
@@ -1107,7 +1511,12 @@ class MainWindow(QMainWindow):
             f"{format_timestamp(self._video_pos_ms)} / {format_timestamp(self._video_duration_ms)}"
         )
 
-        if resume_pos_ms > 0:
+        if audio_only:
+            if resume_pos_ms > 0:
+                self._video_widget.load_video(resolved, start_ms=resume_pos_ms, audio_only=True)
+            else:
+                self._video_widget.load_video(resolved, audio_only=True)
+        elif resume_pos_ms > 0:
             self._video_widget.load_video(resolved, start_ms=resume_pos_ms)
         else:
             self._video_widget.load_video(resolved)
@@ -1115,7 +1524,7 @@ class MainWindow(QMainWindow):
         self._video_widget.set_speed(self.settings.playback_speed)
         self._video_widget.set_brightness(self.settings.brightness)
 
-        # Load matching local sidecar subtitles immediately and restore previous selection
+        # Load matching local sidecar subtitles/lyrics immediately and restore previous selection
         self._tracks = discover_local_subtitles(resolved)
         self._suppress_state_save = True
         try:
@@ -1125,12 +1534,13 @@ class MainWindow(QMainWindow):
         if not self._pending_restore_track_id:
             self._save_current_video_state(force=True, position_ms=resume_pos_ms)
 
-        # Scan embedded MKV/WebM text tracks asynchronously
-        def _scan_embedded() -> None:
-            embedded = extract_mkv_text_subtitles(resolved)
-            self._embedded_scan_done.emit(resolved, embedded)
+        # Scan embedded MKV/WebM text tracks asynchronously (video containers only)
+        if not audio_only:
+            def _scan_embedded() -> None:
+                embedded = extract_mkv_text_subtitles(resolved)
+                self._embedded_scan_done.emit(resolved, embedded)
 
-        threading.Thread(target=_scan_embedded, daemon=True).start()
+            threading.Thread(target=_scan_embedded, daemon=True).start()
 
     @staticmethod
     def _compute_resume_position_ms(saved: VideoPlaybackState | None) -> int:
@@ -1226,7 +1636,12 @@ class MainWindow(QMainWindow):
     def _select_best_track(self) -> None:
         if not self._tracks:
             self._current_track_idx = -1
-            self._apply_cue_list([], status_text="未找到字幕（可点击「搜/下字幕」或菜单「字幕 → 生成字幕」）")
+            empty_hint = (
+                "未找到歌词（可点击「🎵 歌词」联网搜索下载 .lrc，或拖入歌词文件）"
+                if self._is_audio_only
+                else "未找到字幕（可点击「🔍 字幕」或菜单「字幕 → 生成字幕」）"
+            )
+            self._apply_cue_list([], status_text=empty_hint)
             self._sidebar.set_tracks([], -1)
             return
 
@@ -1255,6 +1670,8 @@ class MainWindow(QMainWindow):
         self._apply_cue_list(clone_cues(tr.cues), status_text=f"已加载 {len(tr.cues)} 句 · {tr.title}")
         self._sidebar.set_tracks(self._tracks, idx)
         self._save_current_video_state(force=True)
+        if tr.source == "lyrics":
+            self._maybe_enable_bilingual_cn()
 
     def load_external_subtitle(
         self,
@@ -1286,7 +1703,11 @@ class MainWindow(QMainWindow):
             else:
                 resolved_lang = detect_language_from_cues(cues)
 
-        prefix = {"downloaded": "在线 · ", "generated": "Whisper · "}.get(source, "本地 · ")
+        prefix = {
+            "downloaded": "在线 · ",
+            "generated": "Whisper · ",
+            "lyrics": "歌词 · ",
+        }.get(source, "本地 · ")
         track = SubtitleTrack(
             track_id=f"file:{p.resolve()}",
             title=f"{prefix}{p.name}",
@@ -1405,6 +1826,7 @@ class MainWindow(QMainWindow):
     def _on_video_file_loaded(self, loaded_path: str) -> None:
         if not self._video_path or normalize_video_key(loaded_path) != normalize_video_key(self._video_path):
             return
+        self._update_music_stage_info(loaded_path)
         self._finalize_audio_restore()
         target_ms = self._pending_resume_pos_ms
         if target_ms <= 0:
@@ -2206,9 +2628,11 @@ class MainWindow(QMainWindow):
                 get_tracks=lambda: (self._tracks, self._current_track_idx),
                 get_cues=lambda: (self._orig_cues, self._cues),
                 initial_tab=tab_idx,
+                get_song_metadata=self._current_media_tags,
                 parent=self,
             )
             self._sub_dialog.subtitle_files_downloaded.connect(self._on_subtitle_files_downloaded)
+            self._sub_dialog.lyric_files_downloaded.connect(self._on_lyric_files_downloaded)
             self._sub_dialog.local_file_requested.connect(lambda p: self.load_external_subtitle(p, source="external"))
             self._sub_dialog.track_activate_requested.connect(self._activate_track_index)
             self._sub_dialog.rescan_tracks_requested.connect(self._rescan_all_tracks)
@@ -2223,6 +2647,15 @@ class MainWindow(QMainWindow):
         self._sub_dialog.show()
         self._sub_dialog.raise_()
         self._sub_dialog.activateWindow()
+
+    def _on_lyric_files_downloaded(self, paths: list[Path]) -> None:
+        if not paths:
+            return
+        best = paths[0]
+        if self.load_external_subtitle(best, source="lyrics"):
+            self._maybe_enable_bilingual_cn()
+            self._sidebar.set_cues(self._cues, f"已加载 {len(self._cues)} 句歌词 · {best.name}")
+            self._sync_subtitle()
 
     def _on_generated_subtitle_ready(self, path: str, language: str = "") -> None:
         """Load a freshly generated Whisper subtitle track and select it."""
@@ -2661,9 +3094,9 @@ class MainWindow(QMainWindow):
             if not local_path.is_file():
                 continue
             ext = local_path.suffix.lower()
-            if ext in VIDEO_EXTENSIONS:
+            if is_media_path(local_path):
                 self.open_video_file(local_path)
-            elif ext in SUBTITLE_EXTENSIONS:
+            elif ext in SUBTITLE_EXTENSIONS or ext in LYRIC_EXTENSIONS:
                 self.load_external_subtitle(local_path)
 
     def eventFilter(self, obj, event: QEvent) -> bool:
@@ -2784,13 +3217,15 @@ class MainWindow(QMainWindow):
                     return True
                 elif key == Qt.Key.Key_Up:
                     if ke.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                        self._brightness_slider.setValue(min(100, self._brightness_slider.value() + 5))
+                        if not self._is_audio_only:
+                            self._brightness_slider.setValue(min(100, self._brightness_slider.value() + 5))
                     else:
                         self._vol_slider.setValue(min(130, self._vol_slider.value() + 5))
                     return True
                 elif key == Qt.Key.Key_Down:
                     if ke.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                        self._brightness_slider.setValue(max(-100, self._brightness_slider.value() - 5))
+                        if not self._is_audio_only:
+                            self._brightness_slider.setValue(max(-100, self._brightness_slider.value() - 5))
                     else:
                         self._vol_slider.setValue(max(0, self._vol_slider.value() - 5))
                     return True

@@ -44,6 +44,38 @@ VIDEO_EXTENSIONS = (
     ".wtv",
 )
 
+# Audio formats supported by libmpv for music mode (with lyrics rendered as subtitles).
+AUDIO_EXTENSIONS = (
+    ".mp3",
+    ".flac",
+    ".wav",
+    ".m4a",
+    ".m4b",
+    ".aac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".wma",
+    ".ape",
+    ".aiff",
+    ".aif",
+    ".mka",
+    ".wv",
+)
+
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS
+
+
+def is_audio_path(path: str | Path) -> bool:
+    """Return True when ``path`` has a supported audio-only extension."""
+    return Path(path).suffix.lower() in AUDIO_EXTENSIONS
+
+
+def is_media_path(path: str | Path) -> bool:
+    """Return True when ``path`` is a supported video or audio file."""
+    ext = Path(path).suffix.lower()
+    return ext in VIDEO_EXTENSIONS or ext in AUDIO_EXTENSIONS
+
 
 def get_app_data_dir() -> Path:
     """Return persistent user data directory under %APPDATA% (or fallback)."""

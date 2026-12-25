@@ -897,7 +897,7 @@ class TranscriptSidebar(QFrame):
         self._list_view.phrase_selected.connect(self.phrase_selected.emit)
         self._list_view.user_scrolled.connect(self._mark_manual_scroll)
 
-        self._empty_lbl = QLabel("暂未加载字幕。\n可拖入视频或 .srt/.ass/.vtt 字幕，\n或点击上方「搜/下字幕」联网搜索下载。")
+        self._empty_lbl = QLabel("暂未加载字幕 / 歌词。\n可拖入视频、音乐或 .srt/.ass/.vtt/.lrc 字幕歌词文件，\n或点击上方「🔍 字幕」「🎵 歌词」联网搜索下载。")
         self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_lbl.setStyleSheet("color: #94a3b8; font-size: 12.5px; padding: 28px; line-height: 1.5;")
 

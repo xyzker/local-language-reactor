@@ -345,6 +345,38 @@ def test_segments_to_cues_cleans_and_trims_overlaps():
     assert cues[1].end_ms < 1200  # overlap with the third cue was trimmed
 
 
+def test_segments_to_cues_drops_silence_hallucinations_and_caps_stretched_spans(tmp_path):
+    cues = segments_to_cues(
+        [
+            {"start": 10.0, "end": 70.0, "text": "短い歌詞", "no_speech_prob": 0.05},
+            {"start": 70.0, "end": 80.0, "text": "ご視聴ありがとうございました", "no_speech_prob": 0.9},
+            {"start": 70.0, "end": 76.0, "text": "次の歌詞", "no_speech_prob": 0.2},
+        ]
+    )
+    assert [c.text for c in cues] == ["短い歌詞", "次の歌詞"]
+    # A 60-second span on a tiny line is clamped to a plausible display duration.
+    assert cues[0].end_ms - cues[0].start_ms <= 10_000
+    assert cues[1].end_ms == 76_000
+
+
+def test_load_whisper_srt_clamps_stretched_cues(tmp_path):
+    stretched = tmp_path / "Show.whisper.ja.srt"
+    stretched.write_text(
+        "1\n00:00:10,000 --> 00:10:00,000\n短いです\n\n"
+        "2\n00:10:00,000 --> 00:10:05,000\n次の文です\n",
+        encoding="utf-8",
+    )
+    cues = load_subtitle_file(stretched)
+    assert cues[0].start_ms == 10_000
+    assert cues[0].end_ms < 40_000
+    assert cues[1].end_ms == 605_000
+
+    # Non-Whisper subtitle files keep their authored durations unchanged.
+    normal = tmp_path / "movie.srt"
+    normal.write_text("1\n00:00:10,000 --> 00:10:00,000\nLong scene text\n", encoding="utf-8")
+    assert load_subtitle_file(normal)[0].end_ms == 600_000
+
+
 def test_generate_subtitles_for_video_auto_japanese(tmp_path):
     video = tmp_path / "anime.mkv"
     video.write_bytes(b"0")
@@ -363,7 +395,7 @@ def test_generate_subtitles_for_video_auto_japanese(tmp_path):
         status_callback=statuses.append,
     )
     assert result.language == "ja"
-    assert fake.kwargs and fake.kwargs.get("vad_filter") is True
+    assert fake.kwargs and fake.kwargs.get("vad_filter") is False
     assert "language" not in fake.kwargs
     assert result.output_path == tmp_path / "anime.whisper.ja.srt"
     assert result.output_path.is_file()
@@ -569,8 +601,9 @@ def test_gui_subtitle_studio_has_generation_tab_and_loads_generated_track(tmp_pa
         win.open_subtitle_studio(3)
         dlg = win._sub_dialog
         assert dlg is not None
-        assert dlg._tabs.count() == 4
+        assert dlg._tabs.count() == 5
         assert dlg._tabs.currentIndex() == 3
+        assert dlg._tabs.tabText(4).startswith("🎵")
         assert dlg._gen_lang_combo.findData("ja") >= 0
         assert dlg._gen_lang_combo.findData("en") >= 0
         assert dlg._gen_lang_combo.findData("auto") >= 0

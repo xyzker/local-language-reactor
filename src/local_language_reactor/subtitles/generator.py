@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from local_language_reactor.subtitles.models import SubtitleCue
-from local_language_reactor.subtitles.parser import save_subtitle_file
+from local_language_reactor.subtitles.parser import clamp_long_cue_durations, save_subtitle_file
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("en", "ja")
 LANGUAGE_LABELS: dict[str, str] = {"en": "英语", "ja": "日语", "auto": "自动检测"}
@@ -171,6 +171,16 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
         text = _clean_segment_text(_segment_value(seg, "text", ""))
         if not text:
             continue
+        # Whisper emits stock "thanks for watching" phrases over long instrumental or
+        # silent stretches, flagged by a very high no_speech_prob. Drop those while
+        # keeping real singing (whose no_speech_prob stays well below this threshold).
+        no_speech = _segment_value(seg, "no_speech_prob", None)
+        if no_speech is not None:
+            try:
+                if float(no_speech) > 0.8:
+                    continue
+            except (TypeError, ValueError):
+                pass
         try:
             start = float(_segment_value(seg, "start", 0.0) or 0.0)
             end = float(_segment_value(seg, "end", 0.0) or 0.0)
@@ -193,7 +203,7 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
             if prev.end_ms <= prev.start_ms:
                 prev.end_ms = prev.start_ms + 150
         cleaned.append(cue)
-    return cleaned
+    return clamp_long_cue_durations(cleaned)
 
 
 def _require_faster_whisper():
@@ -294,7 +304,12 @@ def transcribe_video(
         raise SubtitleGenerationCancelled("已取消字幕生成")
 
     kwargs: dict[str, Any] = {
-        "vad_filter": True,
+        # Keep Silero VAD disabled: it treats music/singing as non-speech (so concert
+        # songs get no subtitles at all), and because its chunks are concatenated it
+        # remaps timestamps across the removed audio, stretching one short line over
+        # many minutes of silence. Without VAD, Whisper keeps the real timeline and
+        # transcribes both spoken and sung sections.
+        "vad_filter": False,
         "beam_size": 5,
         "condition_on_previous_text": False,
     }

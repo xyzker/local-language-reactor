@@ -13,6 +13,8 @@ from local_language_reactor.dictionary.japanese import KANA_RE, is_japanese_text
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 
 SUBTITLE_EXTENSIONS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
+LYRIC_EXTENSIONS = (".lrc",)
+SIDECAR_SUBTITLE_EXTENSIONS = SUBTITLE_EXTENSIONS + LYRIC_EXTENSIONS
 ASS_OVERRIDE_RE = re.compile(r"\{[^}]*\}")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
@@ -167,17 +169,69 @@ def _dedupe_adjacent_cues(cues: list[SubtitleCue]) -> list[SubtitleCue]:
     return merged
 
 
+WHISPER_FILENAME_TAG = ".whisper."
+
+
+def max_plausible_cue_duration_ms(text: str) -> int:
+    """Generous upper bound for how long a cue's text can reasonably stay on screen."""
+    compact = re.sub(r"\s+", "", text or "")
+    return max(8_000, min(25_000, 2_000 + 400 * len(compact)))
+
+
+def clamp_long_cue_durations(cues: list[SubtitleCue]) -> list[SubtitleCue]:
+    """Cap over-long cue end times while leaving normal cues untouched.
+
+    Whisper's VAD-filtered timestamps can stretch a single short segment across many
+    minutes (e.g. a line sung before a long instrumental break), which used to leave
+    that line displayed until the next cue. Clamping generated cues to a text-length
+    based maximum keeps the subtitle on screen only while its words could be spoken;
+    very long spans in existing `.whisper.*.srt` files are repaired the same way.
+    """
+    if not cues:
+        return cues
+    clamped: list[SubtitleCue] = []
+    for idx, cue in enumerate(cues):
+        start = max(0, int(cue.start_ms))
+        end = max(start + 150, int(cue.end_ms))
+        limit = start + max_plausible_cue_duration_ms(cue.text)
+        if idx + 1 < len(cues):
+            next_start = int(cues[idx + 1].start_ms)
+            if next_start > start:
+                limit = min(limit, next_start)
+        if end > limit:
+            end = max(start + 150, limit)
+        if start != cue.start_ms or end != cue.end_ms:
+            clamped.append(
+                SubtitleCue(
+                    start_ms=start,
+                    end_ms=end,
+                    text=cue.text,
+                    secondary_text=cue.secondary_text,
+                )
+            )
+        else:
+            clamped.append(cue)
+    return clamped
+
+
 def load_subtitle_file(path: str | Path) -> list[SubtitleCue]:
-    """Read and parse a local subtitle file with robust encoding auto-detection."""
+    """Read and parse a local subtitle or LRC lyric file with encoding auto-detection."""
     p = Path(path)
     raw = p.read_bytes()
     text = decode_subtitle_bytes(raw)
     ext = p.suffix.lower().lstrip(".")
+    if ext == "lrc":
+        from local_language_reactor.subtitles.lyrics import parse_lrc_text
+
+        return parse_lrc_text(text)
     fmt = ext if ext in {"srt", "ass", "ssa", "vtt", "sub", "tmp"} else None
     try:
-        return parse_subtitle_text(text, fmt=fmt)
+        cues = parse_subtitle_text(text, fmt=fmt)
     except Exception:
-        return parse_subtitle_text(text, fmt=None)
+        cues = parse_subtitle_text(text, fmt=None)
+    if WHISPER_FILENAME_TAG in p.name.lower():
+        cues = clamp_long_cue_durations(cues)
+    return cues
 
 
 def save_subtitle_file(cues: list[SubtitleCue], path: str | Path, include_secondary: bool = True) -> Path:
@@ -199,13 +253,20 @@ def save_subtitle_file(cues: list[SubtitleCue], path: str | Path, include_second
 
 
 def discover_local_subtitles(video_path: str | Path) -> list[SubtitleTrack]:
-    """Find matching sidecar subtitles alongside the video or in Subs/Subtitles directories."""
+    """Find matching sidecar subtitles/lyrics alongside the media or in Subs/Lyrics dirs."""
     vp = Path(video_path)
     if not vp.exists():
         return []
 
     stem_lower = vp.stem.lower()
-    search_dirs = [vp.parent, vp.parent / "Subs", vp.parent / "Subtitles", vp.parent / "subs"]
+    search_dirs = [
+        vp.parent,
+        vp.parent / "Subs",
+        vp.parent / "Subtitles",
+        vp.parent / "subs",
+        vp.parent / "Lyrics",
+        vp.parent / "lyrics",
+    ]
     tracks: list[SubtitleTrack] = []
     seen_paths: set[Path] = set()
 
@@ -213,7 +274,10 @@ def discover_local_subtitles(video_path: str | Path) -> list[SubtitleTrack]:
         if not directory.is_dir():
             continue
         for candidate in sorted(directory.iterdir()):
-            if not candidate.is_file() or candidate.suffix.lower() not in SUBTITLE_EXTENSIONS:
+            if (
+                not candidate.is_file()
+                or candidate.suffix.lower() not in SIDECAR_SUBTITLE_EXTENSIONS
+            ):
                 continue
             resolved = candidate.resolve()
             if resolved in seen_paths:
@@ -230,13 +294,16 @@ def discover_local_subtitles(video_path: str | Path) -> list[SubtitleTrack]:
                 except Exception:
                     continue
                 if cues:
+                    is_lyric = candidate.suffix.lower() in LYRIC_EXTENSIONS
                     lang = _guess_language_from_name(candidate.name)
+                    if is_lyric and lang not in ("en", "ja"):
+                        lang = detect_language_from_cues(cues)
                     tracks.append(
                         SubtitleTrack(
                             track_id=f"file:{resolved}",
-                            title=f"本地 · {candidate.name}",
+                            title=f"{'歌词' if is_lyric else '本地'} · {candidate.name}",
                             language=lang,
-                            source="external",
+                            source="lyrics" if is_lyric else "external",
                             file_path=str(resolved),
                             cues=cues,
                         )

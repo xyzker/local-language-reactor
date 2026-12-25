@@ -31,7 +31,7 @@ from local_language_reactor import taskbar
 from local_language_reactor.config import (
     APP_ICON_PATH,
     APP_NAME,
-    VIDEO_EXTENSIONS,
+    MEDIA_EXTENSIONS,
     get_app_data_dir,
 )
 
@@ -49,8 +49,8 @@ PROGID_KEY = rf"Software\Classes\{PROGID}"
 REGISTERED_APPLICATIONS_KEY = r"Software\RegisteredApplications"
 FILE_EXTENSIONS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
 CONTEXT_MENU_LABEL = "用 Local Language Reactor 打开"
-VIDEO_TYPE_LABEL = "Local Language Reactor 视频文件"
-APP_DESCRIPTION = "本地英语 / 日语学习播放器（交互字幕、查词与字幕生成）"
+VIDEO_TYPE_LABEL = "Local Language Reactor 媒体文件"
+APP_DESCRIPTION = "本地英语 / 日语学习播放器（视频与音乐播放、交互字幕、查词、歌词下载与字幕生成）"
 SCHEMA_VERSION = 1
 
 SHCNE_ASSOCCHANGED = 0x08000000
@@ -99,7 +99,7 @@ def normalize_extension(ext: str) -> str:
 
 
 def supported_extensions(extensions: Iterable[str] | None = None) -> tuple[str, ...]:
-    source = VIDEO_EXTENSIONS if extensions is None else extensions
+    source = MEDIA_EXTENSIONS if extensions is None else extensions
     result: list[str] = []
     for raw in source:
         ext = normalize_extension(raw)
@@ -335,7 +335,7 @@ def ensure_file_associations(
     registry=None,
     notify: bool = True,
 ) -> str:
-    """Register this player as a candidate handler for supported video formats.
+    """Register this player as a candidate handler for supported video/audio formats.
 
     Idempotent and cheap on the happy path: existing registry values are checked
     before writing, and missing/stale values are repaired. Never touches
@@ -352,7 +352,7 @@ def ensure_file_associations(
 
     assoc = build_association_spec(spec, extensions=extensions, icon_path=icon_path)
     if not assoc.extensions:
-        logger.warning("No video extensions to register")
+        logger.warning("No media extensions to register")
         return STATE_ERROR
     if not assoc.target or not Path(assoc.target).is_file():
         logger.warning("File association launcher unavailable (target=%r)", assoc.target)
@@ -373,7 +373,7 @@ def ensure_file_associations(
     _write_marker(marker, desired)
     if notify:
         _notify_associations_changed()
-    logger.info("Registered file associations for %d video formats (ProgID=%s)", len(assoc.extensions), PROGID)
+    logger.info("Registered file associations for %d media formats (ProgID=%s)", len(assoc.extensions), PROGID)
     return STATE_REGISTERED
 
 

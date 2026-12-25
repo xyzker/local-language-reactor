@@ -185,7 +185,7 @@ class MpvVideoWidget(QOpenGLWidget):
     def _mpv_ready(self) -> bool:
         return not self._is_shutting_down and getattr(self.mpv, "handle", None) is not None
 
-    def load_video(self, path: str | Path, start_ms: int = 0) -> None:
+    def load_video(self, path: str | Path, start_ms: int = 0, audio_only: bool = False) -> None:
         if not self._mpv_ready():
             return
         resolved = str(Path(path).resolve())
@@ -196,6 +196,13 @@ class MpvVideoWidget(QOpenGLWidget):
         self._reopen_aid_target = None
         try:
             self.mpv.aid = "auto"
+        except Exception:
+            pass
+        # Music files skip libmpv's video pipeline entirely (cover art is not needed: the
+        # Qt music backdrop renders instead). Reset to auto before every video load because
+        # track selection properties persist across loadfile.
+        try:
+            self.mpv.vid = "no" if audio_only else "auto"
         except Exception:
             pass
         self._has_audio_track = False
@@ -363,6 +370,24 @@ class MpvVideoWidget(QOpenGLWidget):
             return max(0, int(float(val) * 1000)) if val is not None else 0
         except Exception:
             return 0
+
+    def get_metadata(self) -> dict[str, str]:
+        """Return normalized media tags (title/artist/album/...) exposed by libmpv."""
+        if not self._mpv_ready():
+            return {}
+        try:
+            raw = self.mpv.metadata
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for key, value in raw.items():
+            name = str(key or "").split("/")[-1].strip().lower()
+            text = str(value or "").strip()
+            if name and text and name not in out:
+                out[name] = text
+        return out
 
     def seek_ms(self, target_ms: int, exact: bool = True) -> None:
         if not self._mpv_ready():

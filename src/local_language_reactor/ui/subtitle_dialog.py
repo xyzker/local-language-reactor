@@ -49,9 +49,20 @@ from local_language_reactor.subtitles.generator import (
     is_faster_whisper_available,
     language_label,
 )
+from local_language_reactor.subtitles.lyrics import (
+    LyricSearcher,
+    LyricSearchResult,
+    guess_lyric_query,
+)
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleSearchResult, SubtitleTrack
 from local_language_reactor.subtitles.parser import save_subtitle_file
 from local_language_reactor.subtitles.searcher import SubtitleSearcher, suggest_search_query
+
+
+def _format_duration(ms: int) -> str:
+    total_sec = max(0, int(ms) // 1000)
+    minutes, seconds = divmod(total_sec, 60)
+    return f"{minutes}:{seconds:02d}"
 
 
 class SubtitleStudioDialog(QDialog):
@@ -69,8 +80,11 @@ class SubtitleStudioDialog(QDialog):
     _download_finished = Signal(list, str)  # downloaded_paths, error
     _gen_progress = Signal(object)  # dict: status / fraction / text
     _gen_finished = Signal(object)  # dict: ok / path / language / cues / cancelled / error
+    _lyric_search_finished = Signal(int, list, list, str)  # seq, results, notes, error
+    _lyric_download_finished = Signal(list, str)  # downloaded_paths, error
 
     subtitle_files_downloaded = Signal(list)  # list[Path]
+    lyric_files_downloaded = Signal(list)  # list[Path]
     generated_subtitle_ready = Signal(str, str)  # path, language
     generation_settings_changed = Signal(object)  # AppSettings
     local_file_requested = Signal(str)
@@ -89,9 +103,10 @@ class SubtitleStudioDialog(QDialog):
         get_cues: Callable[[], tuple[list[SubtitleCue], list[SubtitleCue]]],
         initial_tab: int = 0,
         parent: QWidget | None = None,
+        get_song_metadata: Callable[[], dict] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("字幕中心 · 搜索 / 下载 / 加载 / 校准")
+        self.setWindowTitle("字幕中心 · 搜索 / 下载 / 加载 / 校准 / 歌词")
         self.resize(880, 620)
 
         self._settings = settings
@@ -100,11 +115,14 @@ class SubtitleStudioDialog(QDialog):
         self._get_video_time_ms = get_video_time_ms
         self._get_tracks = get_tracks
         self._get_cues = get_cues
+        self._get_song_metadata = get_song_metadata or (lambda: {})
 
         self._search_results: list[SubtitleSearchResult] = []
         self._last_video_path: str = ""
         self._search_seq: int = 0
         self._search_lang: str = "all"
+        self._lyric_results: list[LyricSearchResult] = []
+        self._lyric_search_seq: int = 0
         self._orig_cues: list[SubtitleCue] = []
         self._work_cues: list[SubtitleCue] = []
         self._anchor1: tuple[int, int] | None = None  # (cue_idx, target_video_ms)
@@ -116,6 +134,8 @@ class SubtitleStudioDialog(QDialog):
         self._download_finished.connect(self._on_download_finished)
         self._gen_progress.connect(self._on_gen_progress)
         self._gen_finished.connect(self._on_gen_finished)
+        self._lyric_search_finished.connect(self._on_lyric_search_finished)
+        self._lyric_download_finished.connect(self._on_lyric_download_finished)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -126,7 +146,8 @@ class SubtitleStudioDialog(QDialog):
         self._tabs.addTab(self._build_local_tab(), "📂 本地与内嵌轨道")
         self._tabs.addTab(self._build_calibrate_tab(), "⏱ 字幕校准")
         self._tabs.addTab(self._build_generate_tab(), "🎙 生成字幕 (Whisper)")
-        self._tabs.setCurrentIndex(max(0, min(3, initial_tab)))
+        self._tabs.addTab(self._build_lyrics_tab(), "🎵 歌词搜索与下载")
+        self._tabs.setCurrentIndex(max(0, min(4, initial_tab)))
         root.addWidget(self._tabs, 1)
 
         self._time_timer = QTimer(self)
@@ -138,16 +159,30 @@ class SubtitleStudioDialog(QDialog):
 
     def refresh_state(self) -> None:
         vp = self._get_video_path()
+        previous_video_path = self._last_video_path
         if vp:
             if vp != self._last_video_path or not self._search_input.text().strip():
                 self._search_input.setText(suggest_search_query(vp))
             self._last_video_path = vp
-            self._video_hint_lbl.setText(f"当前视频: {Path(vp).name}（支持指纹精确匹配）")
+            self._video_hint_lbl.setText(f"当前媒体: {Path(vp).name}（支持指纹精确匹配）")
             self._save_next_to_video_chk.setEnabled(True)
         else:
             self._last_video_path = ""
             self._video_hint_lbl.setText("未加载视频（可输入电影/剧集名称搜索下载字幕）")
             self._save_next_to_video_chk.setEnabled(False)
+
+        if vp:
+            if vp != previous_video_path or not self._lyric_search_input.text().strip():
+                self._lyric_search_input.setText(guess_lyric_query(vp, self._get_song_metadata()))
+            self._lyric_video_hint_lbl.setText(
+                f"当前媒体: {Path(vp).name}（歌词搜索词已根据歌名/歌手自动预填，可修改）"
+            )
+            self._lyric_save_next_chk.setEnabled(True)
+        else:
+            self._lyric_video_hint_lbl.setText(
+                "未加载媒体（可输入「歌手 歌名」搜索同步歌词，下载后直接作为字幕加载）"
+            )
+            self._lyric_save_next_chk.setEnabled(False)
 
         self._refresh_tracks_table()
         orig, curr = self._get_cues()
@@ -427,7 +462,7 @@ class SubtitleStudioDialog(QDialog):
             self,
             "选择字幕文件",
             start_dir,
-            "字幕文件 (*.srt *.ass *.ssa *.vtt *.sub);;所有文件 (*.*)",
+            "字幕 / 歌词 (*.srt *.ass *.ssa *.vtt *.sub *.lrc);;所有文件 (*.*)",
         )
         if file_path:
             self.local_file_requested.emit(file_path)
@@ -457,6 +492,7 @@ class SubtitleStudioDialog(QDialog):
                 "embedded": "内嵌轨道",
                 "downloaded": "在线下载",
                 "generated": "Whisper 生成",
+                "lyrics": "歌词 (LRC)",
             }.get(tr.source, tr.source)
             self._tracks_table.setItem(row, 2, QTableWidgetItem(src_label))
             self._tracks_table.setItem(row, 3, QTableWidgetItem(str(len(tr.cues))))
@@ -729,7 +765,202 @@ class SubtitleStudioDialog(QDialog):
             d0 = self._work_cues[0].start_ms - self._orig_cues[0].start_ms
             self._cal_summary_lbl.setText(f"共 {len(self._work_cues)} 句（首句相对原轴 {d0:+d} ms）")
 
-    # -------------------- Tab 4: Local Subtitle Generation (Whisper) --------------------
+    # -------------------- Tab 4: Synchronized Lyrics Download --------------------
+    def _build_lyrics_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        self._lyric_video_hint_lbl = QLabel()
+        self._lyric_video_hint_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self._lyric_video_hint_lbl.setWordWrap(True)
+        lay.addWidget(self._lyric_video_hint_lbl)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self._lyric_search_input = QLineEdit()
+        self._lyric_search_input.setPlaceholderText("输入「歌手 歌名」或歌曲名搜索同步歌词（回车搜索）...")
+        self._lyric_search_input.returnPressed.connect(self._start_lyric_search)
+
+        self._lyric_provider_combo = QComboBox()
+        self._lyric_provider_combo.addItem("自动（网易云 + LRCLIB）", "auto")
+        self._lyric_provider_combo.addItem("网易云音乐（含中文翻译）", "netease")
+        self._lyric_provider_combo.addItem("LRCLIB（开放歌词库）", "lrclib")
+
+        self._btn_lyric_search = QPushButton("搜索歌词")
+        self._btn_lyric_search.setObjectName("primaryBtn")
+        self._btn_lyric_search.clicked.connect(self._start_lyric_search)
+
+        bar.addWidget(self._lyric_search_input, 1)
+        bar.addWidget(self._lyric_provider_combo)
+        bar.addWidget(self._btn_lyric_search)
+        lay.addLayout(bar)
+
+        self._lyric_status_lbl = QLabel(
+            "歌词来源：网易云音乐（公开搜索与歌词接口，通常含中文翻译）与 LRCLIB（开放同步歌词库，免 Key）。"
+            "下载的同步歌词保存为 .lrc 并直接加载为字幕轨。"
+        )
+        self._lyric_status_lbl.setStyleSheet("color: #7dd3fc; font-size: 11.5px;")
+        self._lyric_status_lbl.setWordWrap(True)
+        lay.addWidget(self._lyric_status_lbl)
+
+        self._lyric_table = QTableWidget(0, 6)
+        self._lyric_table.setHorizontalHeaderLabels(["来源", "歌曲", "歌手", "专辑", "时长", "歌词类型"])
+        self._lyric_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._lyric_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._lyric_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._lyric_table.verticalHeader().setVisible(False)
+        hdr = self._lyric_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self._lyric_table.doubleClicked.connect(lambda _idx: self._download_lyric_selected())
+        lay.addWidget(self._lyric_table, 1)
+
+        note = QLabel(
+            "提示：中英 / 中日双语歌词会与原句配对并自动开启中文翻译行；"
+            "加载后可直接悬停查词、拖选短语、按 A / S / D 逐句跳转，"
+            "也可在「⏱ 字幕校准」中整体平移或导出为 .srt。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #64748b; font-size: 11px;")
+        lay.addWidget(note)
+
+        footer = QHBoxLayout()
+        self._lyric_save_next_chk = QCheckBox("保存到歌曲 / 媒体同目录（下次自动加载）")
+        self._lyric_save_next_chk.setChecked(True)
+        footer.addWidget(self._lyric_save_next_chk)
+        footer.addStretch(1)
+
+        self._btn_lyric_download = QPushButton("下载歌词并作为字幕加载")
+        self._btn_lyric_download.setObjectName("primaryBtn")
+        self._btn_lyric_download.clicked.connect(self._download_lyric_selected)
+        footer.addWidget(self._btn_lyric_download)
+        lay.addLayout(footer)
+        return tab
+
+    def _start_lyric_search(self) -> None:
+        query = self._lyric_search_input.text().strip()
+        if not query:
+            vp = self._get_video_path()
+            if vp:
+                query = guess_lyric_query(vp, self._get_song_metadata())
+                self._lyric_search_input.setText(query)
+        if not query:
+            QMessageBox.information(self, "提示", "请先输入「歌手 歌名」或歌曲名，或打开一个音乐文件。")
+            return
+
+        provider = str(self._lyric_provider_combo.currentData() or "auto")
+        self._btn_lyric_search.setEnabled(False)
+        self._btn_lyric_search.setText("搜索中...")
+        self._lyric_status_lbl.setText("正在并发检索网易云音乐 / LRCLIB 的同步歌词，请稍候...")
+        self._lyric_search_seq += 1
+        seq = self._lyric_search_seq
+        searcher = LyricSearcher()
+
+        def _worker() -> None:
+            try:
+                results, notes = searcher.search(query, provider=provider)
+                self._lyric_search_finished.emit(seq, results, notes, "")
+            except Exception as exc:
+                self._lyric_search_finished.emit(seq, [], [], str(exc))
+            finally:
+                searcher.close()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_lyric_search_finished(self, seq: int, results: list, notes: list, error: str) -> None:
+        if seq != self._lyric_search_seq:
+            return
+        self._btn_lyric_search.setEnabled(True)
+        self._btn_lyric_search.setText("搜索歌词")
+        self._lyric_results = list(results or [])
+        self._lyric_table.setRowCount(0)
+        for item in self._lyric_results:
+            if not isinstance(item, LyricSearchResult):
+                continue
+            row = self._lyric_table.rowCount()
+            self._lyric_table.insertRow(row)
+            self._lyric_table.setItem(row, 0, QTableWidgetItem(item.provider))
+            self._lyric_table.setItem(row, 1, QTableWidgetItem(item.title))
+            self._lyric_table.setItem(row, 2, QTableWidgetItem(item.artist))
+            self._lyric_table.setItem(row, 3, QTableWidgetItem(item.album))
+            self._lyric_table.setItem(row, 4, QTableWidgetItem(_format_duration(item.duration_ms)))
+            kind = "同步 LRC" if item.has_synced else "无时间轴"
+            if item.has_translation:
+                kind += " · 含翻译"
+            self._lyric_table.setItem(row, 5, QTableWidgetItem(kind))
+        if self._lyric_table.rowCount() > 0:
+            self._lyric_table.selectRow(0)
+
+        detail = " · ".join(str(n) for n in (notes or []) if str(n).strip())
+        if error:
+            self._lyric_status_lbl.setText(f"歌词搜索失败: {error}")
+        elif not self._lyric_results:
+            self._lyric_status_lbl.setText(
+                f"未找到同步歌词（{detail or '无匹配结果'}）。可尝试仅输入歌名、补充歌手名或切换歌词来源。"
+            )
+        else:
+            suffix = f"（{detail}）" if detail else ""
+            self._lyric_status_lbl.setText(
+                f"找到 {len(self._lyric_results)} 条同步歌词{suffix}，双击或点击「下载歌词并作为字幕加载」。"
+            )
+
+    def _download_lyric_selected(self) -> None:
+        row = self._lyric_table.currentRow()
+        if not (0 <= row < len(self._lyric_results)):
+            QMessageBox.information(self, "提示", "请先在列表中选择一条同步歌词。")
+            return
+        item = self._lyric_results[row]
+        if not item.has_synced:
+            QMessageBox.information(self, "提示", "该条歌词没有时间轴，无法作为同步字幕使用。")
+            return
+        vp = self._get_video_path()
+        if vp and self._lyric_save_next_chk.isChecked():
+            target_dir = Path(vp).parent
+            preferred_stem = Path(vp).stem
+        else:
+            target_dir = self._download_fallback_dir
+            preferred_stem = ""
+
+        self._btn_lyric_download.setEnabled(False)
+        self._btn_lyric_download.setText("下载中...")
+        who = f"{item.artist} - {item.title}" if item.artist else item.title
+        self._lyric_status_lbl.setText(f"正在从 {item.provider} 下载歌词：{who} ...")
+        searcher = LyricSearcher()
+
+        def _worker() -> None:
+            try:
+                lrc_text = searcher.fetch_lyrics(item)
+                path = searcher.save_lyrics(item, lrc_text, target_dir, preferred_stem=preferred_stem)
+                self._lyric_download_finished.emit([path], "")
+            except Exception as exc:
+                self._lyric_download_finished.emit([], str(exc))
+            finally:
+                searcher.close()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_lyric_download_finished(self, paths: list, error: str) -> None:
+        self._btn_lyric_download.setEnabled(True)
+        self._btn_lyric_download.setText("下载歌词并作为字幕加载")
+        if error:
+            self._lyric_status_lbl.setText(f"歌词下载失败: {error}")
+            QMessageBox.warning(self, "歌词下载失败", error)
+            return
+        if not paths:
+            self._lyric_status_lbl.setText("未下载到可用的同步歌词。")
+            return
+        names = ", ".join(Path(p).name for p in paths)
+        self._lyric_status_lbl.setText(f"下载成功并已加载为字幕: {names}")
+        self.lyric_files_downloaded.emit(paths)
+        self.refresh_state()
+
+    # -------------------- Tab 5: Local Subtitle Generation (Whisper) --------------------
     def _build_generate_tab(self) -> QWidget:
         tab = QWidget()
         lay = QVBoxLayout(tab)
