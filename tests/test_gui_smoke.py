@@ -154,6 +154,9 @@ def test_app_opens_maximized(tmp_path, monkeypatch):
         return win
 
     monkeypatch.setattr(app_mod, "MainWindow", _capture_window)
+    # Never touch the real HKCU file-association registry during tests.
+    monkeypatch.setattr(app_mod, "ensure_file_associations_async", lambda: None)
+    monkeypatch.setattr(app_mod, "ensure_taskbar_shortcut_async", lambda: None)
 
     rc = app_mod.main(["local-language-reactor"])
     assert rc == 0

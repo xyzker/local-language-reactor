@@ -15,6 +15,35 @@ BIN_DIR = PROJECT_ROOT / "bin"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 APP_ICON_PATH = ASSETS_DIR / "app_icon.ico"
 
+# Video formats the player understands (also used for file-association registration
+# and the Open dialog filter). Keep lowercase with leading dots.
+VIDEO_EXTENSIONS = (
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
+    ".webm",
+    ".flv",
+    ".wmv",
+    ".m4v",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".mpg",
+    ".mpeg",
+    ".vob",
+    ".rmvb",
+    ".rm",
+    ".ogv",
+    ".ogm",
+    ".3gp",
+    ".3g2",
+    ".asf",
+    ".divx",
+    ".f4v",
+    ".wtv",
+)
+
 
 def get_app_data_dir() -> Path:
     """Return persistent user data directory under %APPDATA% (or fallback)."""

@@ -42,10 +42,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from local_language_reactor import taskbar
+from local_language_reactor import file_association, taskbar
 from local_language_reactor.audio.speaker import PronunciationPlayer
 from local_language_reactor.config import (
     APP_NAME,
+    VIDEO_EXTENSIONS,
     AppSettings,
     LocalStore,
     VideoPlaybackState,
@@ -74,22 +75,6 @@ from local_language_reactor.ui.settings_dialog import SettingsVocabDialog
 from local_language_reactor.ui.sidebar import TranscriptSidebar, format_timestamp
 from local_language_reactor.ui.subtitle_dialog import SubtitleStudioDialog
 from local_language_reactor.ui.tooltip import DictionaryTooltip
-
-VIDEO_EXTENSIONS = {
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".mov",
-    ".webm",
-    ".flv",
-    ".wmv",
-    ".m4v",
-    ".ts",
-    ".mts",
-    ".mpg",
-    ".mpeg",
-    ".rmvb",
-}
 
 FULLSCREEN_CTRL_HIDE_DELAY_MS = 3000
 FULLSCREEN_CURSOR_HIDE_DELAY_MS = 3000
@@ -792,6 +777,10 @@ class MainWindow(QMainWindow):
         act_load_sub.triggered.connect(self._browse_open_subtitle)
         file_menu.addAction(act_load_sub)
         file_menu.addSeparator()
+        act_default_player = QAction("设为默认播放器（文件关联）...", self)
+        act_default_player.setToolTip("注册为视频文件的打开方式与右键菜单项，并打开 Windows 默认应用设置")
+        act_default_player.triggered.connect(self._set_default_player)
+        file_menu.addAction(act_default_player)
         act_pin = QAction("固定到任务栏...", self)
         act_pin.setToolTip("注册带完整启动参数的任务栏快捷方式，避免固定成无参数的 pythonw.exe")
         act_pin.triggered.connect(self._pin_to_taskbar)
@@ -860,6 +849,68 @@ class MainWindow(QMainWindow):
             act = self._recent_menu.addAction(Path(path).name)
             act.setToolTip(path)
             act.triggered.connect(lambda _chk=False, p=path: self.open_video_file(p))
+
+    def _set_default_player(self) -> None:
+        """Register file associations and guide the user through Windows' default-app UI."""
+        if sys.platform != "win32":
+            QMessageBox.information(self, "设为默认播放器", "该功能仅支持 Windows。")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            state = file_association.ensure_file_associations(force=True)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if state not in (file_association.STATE_OK, file_association.STATE_REGISTERED):
+            QMessageBox.warning(
+                self,
+                "设为默认播放器",
+                "注册文件关联失败（可能被安全策略拦截）。\n\n"
+                "可在项目目录手动执行：\n"
+                ".venv\\Scripts\\python.exe -m local_language_reactor.file_association --force",
+            )
+            return
+
+        statuses = file_association.default_status()
+        default_count = sum(1 for ok in statuses.values() if ok)
+        total = len(statuses)
+        exts_text = " ".join(statuses.keys())
+        box = QMessageBox(self)
+        box.setWindowTitle("设为默认播放器")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("已注册为视频播放器（右键菜单与「打开方式」均已可用）。")
+        if default_count == total:
+            informative = (
+                f"当前 {total} 个视频格式均已由 Local Language Reactor 默认打开。\n"
+                "现在可以在文件夹中直接双击视频文件播放。"
+            )
+        else:
+            informative = (
+                f"当前已设为默认：{default_count}/{total} 个视频格式。\n\n"
+                "受 Windows 11 安全限制，程序不能静默修改默认播放器，需要在系统设置中确认：\n"
+                "1. 点击下方「打开默认应用设置」，进入 Local Language Reactor 的默认应用页面；\n"
+                "2. 在页面中点击「设为默认」（若没有该按钮，请逐个点击视频格式 → 选择 Local Language Reactor → 设为默认）；\n"
+                "3. 返回播放器，即可在文件夹中直接双击视频文件播放。\n\n"
+                "也可以不设默认：在文件夹中右键视频 →「打开方式」或「显示更多选项」→「用 Local Language Reactor 打开」。"
+            )
+        box.setInformativeText(informative)
+        box.setDetailedText(f"支持的扩展名：{exts_text}\n注册表 ProgID：{file_association.PROGID}")
+        box.setMinimumWidth(560)
+        open_btn = None
+        if default_count < total:
+            open_btn = box.addButton("打开默认应用设置", QMessageBox.ButtonRole.ActionRole)
+            if isinstance(open_btn, QPushButton):
+                box.setDefaultButton(open_btn)
+        box.addButton("知道了", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if open_btn is not None and box.clickedButton() is open_btn:
+            if not file_association.open_default_apps_settings():
+                QMessageBox.warning(
+                    self,
+                    "设为默认播放器",
+                    "无法打开 Windows 默认应用设置，请手动打开：\n"
+                    "设置 → 应用 → 默认应用 → Local Language Reactor",
+                )
 
     def _pin_to_taskbar(self) -> None:
         """Make the taskbar pin use our Start Menu shortcut instead of bare pythonw.exe."""
@@ -977,11 +1028,12 @@ class MainWindow(QMainWindow):
 
     # -------------------- Video & Subtitle Loading --------------------
     def _browse_open_video(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "打开本地视频文件",
             self.settings.last_open_dir or "",
-            "视频文件 (*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv *.m4v *.ts *.rmvb);;所有文件 (*.*)",
+            f"视频文件 ({patterns});;所有文件 (*.*)",
         )
         if path:
             self.open_video_file(path)

@@ -71,6 +71,42 @@ cd D:\project\local-language-reactor
 .venv\Scripts\python.exe -m local_language_reactor
 ```
 
+## 设为默认播放器 / 从文件夹直接打开
+
+首次启动时，程序会在后台自动注册为视频文件的候选打开方式（仅写入当前用户 `HKCU`，无需管理员权限）：
+
+- **右键菜单**：在资源管理器中右键视频 →「用 Local Language Reactor 打开」（Windows 11 位于「显示更多选项」中）；
+- **打开方式**：在「打开方式 / 选择其他应用」列表和 Windows「设置 → 应用 → 默认应用」中显示 `Local Language Reactor`；
+- 注册的视频格式：`.mp4` `.mkv` `.avi` `.mov` `.webm` `.flv` `.wmv` `.m4v` `.ts` `.mts` `.m2ts` `.mpg` `.mpeg` `.vob` `.rmvb` `.rm` `.ogv` `.ogm` `.3gp` `.3g2` `.asf` `.divx` `.f4v` `.wtv`。
+
+应用内入口：菜单 **「文件 → 设为默认播放器（文件关联）...」**。
+
+### 关于 Windows 11 的默认播放器限制
+
+Windows 10/11 禁止程序静默修改默认应用（`UserChoice` 受系统保护），因此本程序**不会也无法**在后台偷偷把默认播放器改掉。点击上述菜单后：
+
+1. 程序会完成文件关联注册，并显示当前有多少种视频格式已由本播放器默认打开；
+2. 点击对话框中的「打开默认应用设置」，会直接进入「设置 → 应用 → 默认应用」里 `Local Language Reactor` 的页面（`ms-settings:defaultapps?registeredAppUser=Local%20Language%20Reactor`）；
+3. 在页面中点击「设为默认」；若没有该按钮，请逐个点击视频格式 → 选择 `Local Language Reactor` →「设为默认」；
+4. 完成后即可在文件夹里直接双击视频文件播放。
+
+如果不想修改默认播放器，也可以直接在文件夹里通过右键菜单打开：
+
+- 右键视频 →「用 Local Language Reactor 打开」（Windows 11 先点「显示更多选项」）；
+- 或右键视频 →「打开方式」→「选择其他应用」→ `Local Language Reactor` →「始终」。
+
+命令行管理文件关联：
+
+```powershell
+cd D:\project\local-language-reactor
+.venv\Scripts\python.exe -m local_language_reactor.file_association --force             # 注册 / 更新
+.venv\Scripts\python.exe -m local_language_reactor.file_association --open-settings   # 注册并打开默认应用设置
+.venv\Scripts\python.exe -m local_language_reactor.file_association --status          # 查看各格式是否已是默认
+.venv\Scripts\python.exe -m local_language_reactor.file_association --unregister      # 移除关联与右键菜单
+```
+
+移动项目目录或重建 `.venv` 后，请用新路径运行一次 `--force` 更新注册的启动命令。
+
 ## 固定到任务栏
 
 本程序由 `pythonw.exe -m local_language_reactor` 启动，Windows 默认会把运行中的窗口固定成一个**没有启动参数的 `pythonw.exe`**，点击它只会闪一下 Python 而不会打开播放器。
