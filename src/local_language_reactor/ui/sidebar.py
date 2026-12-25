@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from local_language_reactor.dictionary.tokenizer import (
     phrase_span_runs,
+    resolve_text_language,
     saved_phrase_parts,
     tokenize_text,
 )
@@ -134,6 +135,7 @@ class CueItemDelegate(QStyledItemDelegate):
         super().__init__(parent)
         self._font_family = "Segoe UI"
         self._show_cn = False
+        self._language = "auto"
         self._saved_words: set[str] = set()
         self._saved_phrase_parts: list[tuple[str, ...]] = []
         self._hovered_row = -1
@@ -145,11 +147,18 @@ class CueItemDelegate(QStyledItemDelegate):
     def invalidate_cache(self) -> None:
         self._layout_cache.clear()
 
-    def set_options(self, font_family: str, show_cn: bool, saved_words: set[str]) -> None:
-        if font_family != self._font_family or show_cn != self._show_cn:
+    def set_options(
+        self, font_family: str, show_cn: bool, saved_words: set[str], language: str = "auto"
+    ) -> None:
+        if (
+            font_family != self._font_family
+            or show_cn != self._show_cn
+            or language != self._language
+        ):
             self._layout_cache.clear()
         self._font_family = font_family
         self._show_cn = show_cn
+        self._language = language or "auto"
         self._saved_words = saved_words
         self._saved_phrase_parts = saved_phrase_parts(saved_words)
 
@@ -192,7 +201,7 @@ class CueItemDelegate(QStyledItemDelegate):
         line_h = fm_en.height() + 4
 
         boxes: list[WordBox] = []
-        for tok in tokenize_text(cue.text):
+        for tok in tokenize_text(cue.text, self._language):
             if tok.kind == "text":
                 # Keep spaces lightweight without painting hover boxes
                 adv = fm_en.horizontalAdvance(tok.value)
@@ -620,7 +629,11 @@ class TranscriptListView(QListView):
         ]
 
         if len(selected_boxes) >= 2:
-            phrase = " ".join(wb.text for _, wb in selected_boxes)
+            context_text = cue.text
+            if resolve_text_language(context_text, self._delegate._language) == "ja":
+                phrase = "".join(wb.text for _, wb in selected_boxes)
+            else:
+                phrase = " ".join(wb.text for _, wb in selected_boxes)
             phrase_rect = QRect()
             for _box_idx, wb in selected_boxes:
                 word_rect = wb.rect.translated(row_rect.topLeft())
@@ -964,6 +977,7 @@ class TranscriptSidebar(QFrame):
         auto_pronounce: bool,
         auto_scroll: bool,
         saved_words: set[str],
+        language: str = "auto",
     ) -> None:
         self._auto_scroll = auto_scroll
         self._btn_enabled.setText("已开启" if enabled else "已关闭")
@@ -978,6 +992,6 @@ class TranscriptSidebar(QFrame):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-        self._delegate.set_options(font_family, show_cn, saved_words)
+        self._delegate.set_options(font_family, show_cn, saved_words, language=language)
         self._list_view.doItemsLayout()
         self._list_view.viewport().update()

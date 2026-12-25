@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from local_language_reactor.dictionary.tokenizer import (
     phrase_span_runs,
+    resolve_text_language,
     saved_phrase_parts,
     tokenize_text,
 )
@@ -267,6 +268,7 @@ class SubtitleOverlay(QFrame):
         self._custom_pos: list[float] | None = None
         self._font_family = "Segoe UI"
         self._font_size = 24
+        self._language = "auto"
         self._show_cn = False
         self._controls_visible_offset = 24
 
@@ -452,9 +454,12 @@ class SubtitleOverlay(QFrame):
         auto_pause: bool,
         show_sidebar: bool,
         custom_pos: list[float] | None,
+        language: str = "auto",
     ) -> None:
+        lang_changed = language != self._language
         self._font_family = font_family
         self._font_size = font_size
+        self._language = language or "auto"
         self._show_cn = show_cn
         self._custom_pos = custom_pos
 
@@ -471,6 +476,8 @@ class SubtitleOverlay(QFrame):
         self._cn_lbl.setFont(cn_font)
         if not show_cn:
             self._cn_lbl.hide()
+        if lang_changed and self._current_en_text:
+            self._rebuild_tokens(self._current_en_text)
 
         self.reposition()
 
@@ -626,7 +633,7 @@ class SubtitleOverlay(QFrame):
                 w.deleteLater()
 
         en_font, _ = self._make_fonts()
-        tokens = tokenize_text(text)
+        tokens = tokenize_text(text, self._language)
         pending_leading = ""
         idx = 0
 
@@ -799,8 +806,11 @@ class SubtitleOverlay(QFrame):
 
         if len(selected) >= 2:
             self._phrase_anchor_idx = -1
-            phrase = " ".join(widget.display_word for widget in selected)
             context = selected[0].context
+            if resolve_text_language(context, self._language) == "ja":
+                phrase = "".join(widget.display_word for widget in selected)
+            else:
+                phrase = " ".join(widget.display_word for widget in selected)
             phrase_rect = QRect()
             for widget in selected:
                 rect = QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())

@@ -1,4 +1,4 @@
-"""Multi-source English-to-Chinese dictionary, example sentences, pronunciation URLs, and line translation."""
+"""Multi-source English/Japanese-to-Chinese dictionary, example sentences, pronunciation URLs, and line translation."""
 
 from __future__ import annotations
 
@@ -6,22 +6,27 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
 from local_language_reactor.config import LocalStore
+from local_language_reactor.dictionary import japanese as ja
 from local_language_reactor.dictionary.lemmatizer import CONTRACTION_MAP, get_word_candidates
 from local_language_reactor.dictionary.mini_dict import load_mini_dict
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 MAX_EXAMPLES = 4
 FETCH_TIMEOUT = 3.5
 PHRASE_CACHE_PREFIX = "phrase:"
+JA_WORD_CACHE_PREFIX = "ja:"
+JA_PHRASE_CACHE_PREFIX = "ja-phrase:"
 MAX_PHRASE_CHARS = 300
 MAX_PHRASE_TERMS_PER_GROUP = 8
+MAX_JA_DEINFLECT_CANDIDATES = 3
 PHRASE_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*(?:-[A-Za-z]+)*")
 
 # 整句翻译（「中文译文」）的限流与失败退避参数。
@@ -40,7 +45,13 @@ LINE_TX_BATCH_LIMIT = 16  # 单次批量请求最多打包多少句
 TRANSLATION_PROVIDERS = ("microsoft", "google", "mymemory")
 # Google 免费接口有两个独立限流的 host：translate.googleapis.com 经常 429，
 # 而 Chrome 扩展端使用的 clients5 往往仍然可用，两个都失败才降级到 MyMemory。
-GOOGLE_WEB_URL = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=zh-CN&q="
+GOOGLE_WEB_URL_TEMPLATE = (
+    "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={sl}&tl=zh-CN&q="
+)
+GOOGLE_WEB_URL = GOOGLE_WEB_URL_TEMPLATE.format(sl="en")
+JA_PITCH_RE = re.compile(r"[\u2460-\u24ea]")
+JA_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+JA_VOICE_URL = "https://dict.youdao.com/dictvoice?audio={word}&le=jap"
 MYMEMORY_QUOTA_RE = re.compile(
     r"my\s*memory\s+warning|used all available free translations|quota", re.IGNORECASE
 )
@@ -100,6 +111,8 @@ class WordEntry:
     source: str = "local"
     is_phrase: bool = False
     word_count: int = 0
+    lang: str = "en"
+    reading: str = ""
 
     def to_cache_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +133,8 @@ class WordEntry:
             "source": self.source,
             "isPhrase": self.is_phrase,
             "wordCount": self.word_count,
+            "lang": self.lang,
+            "reading": self.reading,
             "cachedAt": int(time.time() * 1000),
         }
 
@@ -162,6 +177,8 @@ class WordEntry:
             source="cache",
             is_phrase=bool(data.get("isPhrase", False)),
             word_count=int(data.get("wordCount", 0) or 0),
+            lang=str(data.get("lang", "en") or "en"),
+            reading=str(data.get("reading", "") or ""),
         )
 
 
@@ -175,8 +192,18 @@ def build_youdao_voice_url(word: str, accent: str = "us") -> str:
     return f"https://dict.youdao.com/dictvoice?audio={quote(word)}&type={voice_type}"
 
 
-def normalize_phrase_text(raw_text: str) -> str:
+def build_youdao_ja_voice_url(text: str) -> str:
+    """Youdao's Japanese voice endpoint takes the kana reading with ``le=jap``."""
+    clean = str(text or "").strip()
+    if not clean:
+        return ""
+    return JA_VOICE_URL.format(word=quote(clean))
+
+
+def normalize_phrase_text(raw_text: str, lang: str = "en") -> str:
     """Normalize a drag-selected phrase while preserving its internal punctuation."""
+    if lang == "ja":
+        return ja.normalize_phrase(raw_text)
     text = str(raw_text or "").replace("’", "'").replace("‘", "'")
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"^[^A-Za-z0-9]+", "", text)
@@ -184,7 +211,9 @@ def normalize_phrase_text(raw_text: str) -> str:
     return text.strip()
 
 
-def count_phrase_words(text: str) -> int:
+def count_phrase_words(text: str, lang: str = "en") -> int:
+    if lang == "ja":
+        return ja.count_words(text)
     return len(PHRASE_WORD_RE.findall(str(text or "")))
 
 
@@ -293,6 +322,62 @@ def _sanitize_translation(raw: Any) -> str:
     if not text or MYMEMORY_QUOTA_RE.search(text) or not CJK_RE.search(text):
         return ""
     return re.sub(r"\s+", " ", text)
+
+
+def _clean_ja_reading(raw: Any) -> str:
+    s = str(raw or "").replace("·", "").replace("・", "")
+    s = JA_PITCH_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    first = s.split(" ")[0]
+    return first if JA_KANA_RE.search(first) else ""
+
+
+def _collect_jc_strings(node: Any, out: list[str] | None = None) -> list[str]:
+    """Collect meaning strings from Youdao jc `tr.l` structures, skipping example markup."""
+    if out is None:
+        out = []
+    if node is None:
+        return out
+    if isinstance(node, str):
+        text = _strip_tags(node)
+        if text:
+            out.append(text)
+        return out
+    if isinstance(node, list):
+        for item in node:
+            _collect_jc_strings(item, out)
+        return out
+    if isinstance(node, dict):
+        text_value = node.get("#text")
+        if isinstance(text_value, str):
+            text = _strip_tags(text_value)
+            if text:
+                out.append(text)
+            return out
+        if node.get("l") is not None:
+            return _collect_jc_strings(node.get("l"), out)
+        if node.get("i") is not None:
+            return _collect_jc_strings(node.get("i"), out)
+    return out
+
+
+def _read_jc_value(node: Any) -> str:
+    if not node:
+        return ""
+    if isinstance(node, str):
+        return node.strip()
+    if isinstance(node, dict):
+        if isinstance(node.get("i"), str):
+            return str(node["i"]).strip()
+        if isinstance(node.get("i"), list):
+            joined = "".join(part for part in node["i"] if isinstance(part, str))
+            if joined:
+                return joined.strip()
+        if node.get("l") is not None:
+            return _read_jc_value(node.get("l"))
+    return ""
 
 
 class DictionaryService:
@@ -448,11 +533,14 @@ class DictionaryService:
             "examples": examples,
         }
 
-    def _fetch_google_dict(self, text: str, is_single_word: bool = True) -> dict[str, Any] | None:
+    def _fetch_google_dict(
+        self, text: str, is_single_word: bool = True, lang: str = "en"
+    ) -> dict[str, Any] | None:
+        sl = "ja" if lang == "ja" else "en"
         if not is_single_word:
             url = (
                 "https://translate.googleapis.com/translate_a/single"
-                f"?client=gtx&sl=en&tl=zh-CN&dt=t&q={quote(text)}"
+                f"?client=gtx&sl={sl}&tl=zh-CN&dt=t&q={quote(text)}"
             )
             data = self._fetch_json(url)
             if not isinstance(data, list) or not data or not isinstance(data[0], list):
@@ -462,7 +550,7 @@ class DictionaryService:
 
         url = (
             "https://translate.googleapis.com/translate_a/single"
-            f"?client=gtx&sl=en&tl=zh-CN&dj=1&dt=t&dt=bd&dt=ex&q={quote(text)}"
+            f"?client=gtx&sl={sl}&tl=zh-CN&dj=1&dt=t&dt=bd&dt=ex&q={quote(text)}"
         )
         data = self._fetch_json(url)
         if not isinstance(data, dict):
@@ -491,20 +579,24 @@ class DictionaryService:
             "examples": examples,
         }
 
-    def _fetch_google_web(self, text: str) -> str:
+    def _fetch_google_web(self, text: str, lang: str = "en") -> str:
         """Translate a whole line with Google, trying both free hosts.
 
         ``translate.googleapis.com`` (gtx) is the classic free API but is the first to
         return 429; ``clients5.google.com`` (Chrome extension host) keeps its own quota
         and often still answers. Either success is enough for this provider.
         """
-        res = self._fetch_google_dict(text, is_single_word=False)
+        if lang == "ja":
+            res = self._fetch_google_dict(text, is_single_word=False, lang="ja")
+        else:
+            res = self._fetch_google_dict(text, is_single_word=False)
         translated = _sanitize_translation(res.get("translation")) if isinstance(res, dict) else ""
         if translated:
             return translated
         if time.monotonic() < self._google5_cooldown_until:
             return ""
-        data = self._fetch_json(GOOGLE_WEB_URL + quote(text))
+        web_url = GOOGLE_WEB_URL_TEMPLATE.format(sl="ja" if lang == "ja" else "en")
+        data = self._fetch_json(web_url + quote(text))
         if isinstance(data, list):
             joined = "".join(str(part) for part in data if isinstance(part, str) and part)
             return _sanitize_translation(joined)
@@ -551,8 +643,11 @@ class DictionaryService:
             "examples": examples,
         }
 
-    def _fetch_mymemory(self, text: str) -> str:
-        data = self._fetch_json(f"https://api.mymemory.translated.net/get?q={quote(text)}&langpair=en|zh-CN")
+    def _fetch_mymemory(self, text: str, lang: str = "en") -> str:
+        langpair = "ja|zh-CN" if lang == "ja" else "en|zh-CN"
+        data = self._fetch_json(
+            f"https://api.mymemory.translated.net/get?q={quote(text)}&langpair={langpair}"
+        )
         if not isinstance(data, dict):
             return ""
         payload = data.get("responseData")
@@ -566,7 +661,348 @@ class DictionaryService:
             return ""
         return "" if translated.lower() == text.lower() else translated
 
-    def lookup_word(self, raw_word: str, accent: str = "us") -> WordEntry | None:
+    # -------------------- Japanese dictionary (日 → 中) --------------------
+    @staticmethod
+    def _resolve_lookup_lang(raw: str, lang: str | None) -> str:
+        if lang is None or str(lang).strip().lower() in ("", "auto"):
+            return ja.detect_text_language(raw)
+        return "ja" if ja.normalize_lang(lang) == "ja" else "en"
+
+    def _parse_youdao_examples(self, data: dict[str, Any]) -> list[ExampleSentence]:
+        """Extract bilingual example sentences from a Youdao jsonapi response."""
+        examples: list[ExampleSentence] = []
+        seen: set[str] = set()
+
+        def add(en: str, en_rich: str, cn: str, source: str) -> None:
+            if len(examples) >= MAX_EXAMPLES or not en:
+                return
+            key = re.sub(r"\s+", " ", en.strip()).lower()
+            if not key or key in seen:
+                return
+            seen.add(key)
+            examples.append(ExampleSentence(en=en, en_rich=en_rich or en, cn=cn, source=source))
+
+        pairs = data.get("blng_sents_part", {}).get("sentence-pair", [])
+        if isinstance(pairs, list):
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    continue
+                en = _strip_tags(pair.get("sentence") or pair.get("sentence-eng") or "")
+                en_rich = _sanitize_highlight_html(pair.get("sentence-eng") or pair.get("sentence") or en)
+                add(en, en_rich, str(pair.get("sentence-translation", "")).strip(), str(pair.get("source", "")).strip())
+
+        if len(examples) < MAX_EXAMPLES:
+            expand_list = data.get("expand_ec", {}).get("word", [])
+            if isinstance(expand_list, list) and expand_list:
+                trans_list = expand_list[0].get("transList", []) if isinstance(expand_list[0], dict) else []
+                for item in trans_list or []:
+                    if not isinstance(item, dict):
+                        continue
+                    sents = item.get("content", {}).get("sents", []) if isinstance(item.get("content"), dict) else []
+                    for s in sents or []:
+                        if not isinstance(s, dict):
+                            continue
+                        en = _strip_tags(s.get("sentSpeech") or s.get("sentOrig") or "")
+                        en_rich = _sanitize_highlight_html(s.get("sentOrig") or s.get("sentSpeech") or en)
+                        add(en, en_rich, str(s.get("sentTrans", "")).strip(), str(s.get("source", "")).strip())
+        return examples
+
+    def _fetch_youdao_ja(self, word: str) -> dict[str, Any] | None:
+        """Query Youdao's Japanese-Chinese (`jc`) dictionary endpoint."""
+        if not word:
+            return None
+        dicts = quote(json.dumps({"count": 12, "dicts": [["jc", "blng_sents_part", "simple"]]}))
+        url = (
+            f"https://dict.youdao.com/jsonapi?q={quote(word)}&le=jap&jsonversion=2"
+            f"&client=mobile&dicts={dicts}"
+        )
+        data = self._fetch_json(url)
+        if not isinstance(data, dict):
+            return None
+
+        jc_section = data.get("jc") if isinstance(data.get("jc"), dict) else {}
+        all_words = [w for w in jc_section.get("word", []) if isinstance(w, dict)] if isinstance(jc_section.get("word"), list) else []
+        exact_words = [w for w in all_words if str(w.get("origin", "")).strip() == word]
+        related_words = [
+            w for w in all_words
+            if word in str(w.get("origin", "")) and w not in exact_words
+        ]
+        if exact_words or related_words:
+            jc_words = exact_words + related_words
+        else:
+            jc_words = all_words[:1]
+        jc_word = jc_words[0] if jc_words else None
+        simple_section = data.get("simple") if isinstance(data.get("simple"), dict) else {}
+        simple_list = simple_section.get("word", []) if isinstance(simple_section.get("word"), list) else []
+        simple_word = simple_list[0] if simple_list and isinstance(simple_list[0], dict) else None
+
+        groups: list[MeaningGroup] = []
+        for entry_word in jc_words:
+            for tr_group in entry_word.get("trs", []) or []:
+                if not isinstance(tr_group, dict):
+                    continue
+                pos = str(tr_group.get("pos", "")).strip()
+                meanings: list[str] = []
+                for tr_item in tr_group.get("tr", []) or []:
+                    if not isinstance(tr_item, dict):
+                        continue
+                    for text in _collect_jc_strings(tr_item.get("l")):
+                        if text and text not in meanings:
+                            meanings.append(text)
+                if meanings:
+                    groups.append(MeaningGroup(pos=pos, meanings=meanings))
+
+        reading = _clean_ja_reading(_read_jc_value((jc_word or {}).get("return-phrase")))
+        if not reading:
+            reading = _clean_ja_reading(_read_jc_value((simple_word or {}).get("return-phrase")))
+        if not reading:
+            speech = str((jc_word or {}).get("speech") or (simple_word or {}).get("speech") or "")
+            if speech:
+                try:
+                    reading = _clean_ja_reading(unquote(speech.split("&")[0]))
+                except Exception:
+                    reading = ""
+        if not reading and JA_KANA_RE.search(word) and not re.search(r"[\u4e00-\u9fff]", word):
+            reading = word
+
+        return {
+            "word": word,
+            "matched_word": _read_jc_value((jc_word or {}).get("return-phrase")) or word,
+            "reading": reading,
+            "chinese_meanings": merge_meaning_groups(groups),
+            "examples": self._parse_youdao_examples(data),
+            "origin_matched": bool(exact_words or related_words or not ja.is_kana_only(word)),
+        }
+
+    def _fetch_youdao_suggest(self, word: str) -> dict[str, Any] | None:
+        """Query Youdao suggest index: covers headwords missing from jc and adds kana readings."""
+        if not word:
+            return None
+        url = (
+            "https://dict.youdao.com/suggest?num=5&ver=3.0&doctype=json&cache=false"
+            f"&le=jap&q={quote(word)}"
+        )
+        data = self._fetch_json(url)
+        if not isinstance(data, dict):
+            return None
+        entries = data.get("data", {}).get("entries", []) if isinstance(data.get("data"), dict) else []
+        exact = next(
+            (e for e in entries if isinstance(e, dict) and str(e.get("entry", "")).strip() == word),
+            None,
+        )
+        if exact is None:
+            return None
+        show = str(exact.get("show") or "")
+        reading = ""
+        if "|" in show:
+            reading = _clean_ja_reading(show.split("|", 1)[1])
+        explain = str(exact.get("explain") or "").strip()
+        if not explain:
+            return None
+        m = re.match(r"^【([^】]+)】\s*([\s\S]*)$", explain)
+        pos = m.group(1).strip() if m else ""
+        body = m.group(2) if m else explain
+        meanings = [part.strip() for part in re.split(r"[。；;]+", body) if part.strip()][:8]
+        if not meanings:
+            return None
+        return {
+            "word": word,
+            "reading": reading,
+            "chinese_meanings": [MeaningGroup(pos=pos, meanings=meanings)],
+            "examples": [],
+        }
+
+    def lookup_japanese_word(self, raw_word: str, accent: str = "us") -> WordEntry | None:
+        word = ja.normalize_phrase(raw_word)
+        if not word or len(word) > MAX_PHRASE_CHARS:
+            return None
+
+        cache_key = f"{JA_WORD_CACHE_PREFIX}{word}"
+        if cache_key in self._mem_cache:
+            return WordEntry.from_cache_dict(self._mem_cache[cache_key], accent)
+        persisted = self._persisted_cache.get(cache_key)
+        if isinstance(persisted, dict) and persisted.get("v") == CACHE_VERSION and persisted.get("chineseSummary"):
+            self._mem_cache[cache_key] = persisted
+            return WordEntry.from_cache_dict(persisted, accent)
+
+        glossary = ja.lookup_glossary(word)
+        if glossary:
+            groups = [MeaningGroup(pos=str(glossary["pos"]), meanings=list(glossary["meanings"]))]
+            audio_url = build_youdao_ja_voice_url(word)
+            entry = WordEntry(
+                word=word,
+                lang="ja",
+                audio_url=audio_url,
+                audio_us=audio_url,
+                audio_uk=audio_url,
+                chinese_meanings=groups,
+                chinese_summary=f"{glossary['pos']} {'；'.join(glossary['meanings'])}",
+                source="ja-grammar",
+            )
+            cache_dict = entry.to_cache_dict()
+            self._mem_cache[cache_key] = cache_dict
+            self._persisted_cache[cache_key] = cache_dict
+            self.store.save_dict_cache(self._persisted_cache)
+            return entry
+
+        primary = self._fetch_youdao_ja(word)
+        chinese_meanings = list(primary["chinese_meanings"]) if primary else []
+        if chinese_meanings and primary and primary.get("origin_matched") is False:
+            chinese_meanings = []
+        reading = str((primary or {}).get("reading") or "")
+        examples = list((primary or {}).get("examples") or [])
+        lemma = ""
+
+        if not chinese_meanings:
+            candidates = [
+                candidate
+                for candidate in ja.deinflect(word)
+                if candidate and candidate != word
+            ][:MAX_JA_DEINFLECT_CANDIDATES]
+
+            with ThreadPoolExecutor(max_workers=min(4, len(candidates) + 1)) as pool:
+                suggest_future = pool.submit(self._fetch_youdao_suggest, word)
+                candidate_futures = [pool.submit(self._fetch_youdao_ja, cand) for cand in candidates]
+                suggest_res = suggest_future.result()
+                candidate_results = [fut.result() for fut in candidate_futures]
+
+            hits: list[tuple[int, dict[str, Any]]] = []
+            for idx, res in enumerate(candidate_results):
+                if (
+                    res
+                    and res.get("chinese_meanings")
+                    and res.get("origin_matched") is not False
+                    and len(candidates[idx]) > 1
+                ):
+                    hits.append((idx, res))
+            hits.sort(key=lambda pair: len(candidates[pair[0]]))
+            if hits:
+                idx, hit = hits[0]
+                lemma = candidates[idx]
+                chinese_meanings = list(hit["chinese_meanings"])
+                reading = str(hit.get("reading") or reading)
+                if not examples:
+                    examples = list(hit.get("examples") or [])
+
+            if not chinese_meanings and candidates:
+                pool_candidates = [c for c in candidates if len(c) > 1][:3]
+                if pool_candidates:
+                    with ThreadPoolExecutor(max_workers=len(pool_candidates)) as pool:
+                        suggest_results = list(pool.map(self._fetch_youdao_suggest, pool_candidates))
+                    for cand, res in zip(pool_candidates, suggest_results):
+                        if res and res.get("chinese_meanings"):
+                            lemma = cand
+                            chinese_meanings = list(res["chinese_meanings"])
+                            reading = str(res.get("reading") or reading)
+                            break
+
+            if not chinese_meanings and suggest_res and suggest_res.get("chinese_meanings"):
+                chinese_meanings = list(suggest_res["chinese_meanings"])
+                reading = reading or str(suggest_res.get("reading") or "")
+
+        if not chinese_meanings:
+            google = self._fetch_google_dict(word, is_single_word=True, lang="ja")
+            translation = str((google or {}).get("translation") or "")
+            if not translation:
+                translation = self._fetch_mymemory(word, "ja")
+            if translation and translation.lower() != word.lower():
+                chinese_meanings = [MeaningGroup(pos="释义", meanings=[translation])]
+            if google and google.get("examples") and not examples:
+                examples = list(google["examples"])
+
+        if not chinese_meanings:
+            return None
+
+        audio_url = build_youdao_ja_voice_url(reading or word)
+        summary = " | ".join(
+            f"{m.pos + ' ' if m.pos else ''}{'；'.join(m.meanings)}" for m in chinese_meanings
+        )
+        entry = WordEntry(
+            word=word,
+            lemma=lemma if lemma and lemma != word else "",
+            phonetic=reading,
+            phonetic_us=reading,
+            phonetic_uk=reading,
+            audio_url=audio_url,
+            audio_us=audio_url,
+            audio_uk=audio_url,
+            chinese_meanings=chinese_meanings,
+            chinese_summary=summary,
+            examples=examples[:MAX_EXAMPLES],
+            source="ja",
+            lang="ja",
+            reading=reading,
+        )
+        cache_dict = entry.to_cache_dict()
+        self._mem_cache[cache_key] = cache_dict
+        self._persisted_cache[cache_key] = cache_dict
+        self.store.save_dict_cache(self._persisted_cache)
+        return entry
+
+    def lookup_japanese_phrase(self, raw_text: str, accent: str = "us") -> WordEntry | None:
+        text = ja.normalize_phrase(raw_text)
+        if not text or len(text) > MAX_PHRASE_CHARS:
+            return None
+        word_count = ja.count_words(text)
+        if word_count < 2:
+            return self.lookup_japanese_word(text, accent)
+
+        cache_key = f"{JA_PHRASE_CACHE_PREFIX}{text}"
+        if cache_key in self._mem_cache:
+            return WordEntry.from_cache_dict(self._mem_cache[cache_key], accent)
+        persisted = self._persisted_cache.get(cache_key)
+        if isinstance(persisted, dict) and persisted.get("v") == CACHE_VERSION and persisted.get("chineseSummary"):
+            self._mem_cache[cache_key] = persisted
+            return WordEntry.from_cache_dict(persisted, accent)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            primary_future = pool.submit(self._fetch_youdao_ja, text)
+            google_future = pool.submit(self._fetch_google_dict, text, True, "ja")
+            primary = primary_future.result()
+            google = google_future.result()
+
+        translation = str((google or {}).get("translation") or "")
+        if not translation:
+            translation = self._fetch_mymemory(text, "ja")
+        if translation and translation.lower() == text.lower():
+            translation = ""
+
+        groups: list[MeaningGroup] = []
+        if translation:
+            groups.append(MeaningGroup(pos="释义", meanings=[translation]))
+        if primary and primary.get("chinese_meanings"):
+            for group in primary["chinese_meanings"]:
+                groups.append(MeaningGroup(pos=group.pos or "短语", meanings=list(group.meanings)))
+        chinese_meanings = merge_meaning_groups(groups)
+        if not chinese_meanings:
+            return None
+
+        audio_url = build_youdao_ja_voice_url(text)
+        summary = " | ".join(
+            f"{m.pos + ' ' if m.pos else ''}{'；'.join(m.meanings)}" for m in chinese_meanings
+        )
+        entry = WordEntry(
+            word=text,
+            audio_url=audio_url,
+            audio_us=audio_url,
+            audio_uk=audio_url,
+            chinese_meanings=chinese_meanings,
+            chinese_summary=summary,
+            examples=list((primary or {}).get("examples") or [])[:MAX_EXAMPLES],
+            source="ja-phrase",
+            is_phrase=True,
+            word_count=word_count,
+            lang="ja",
+        )
+        cache_dict = entry.to_cache_dict()
+        self._mem_cache[cache_key] = cache_dict
+        self._persisted_cache[cache_key] = cache_dict
+        self.store.save_dict_cache(self._persisted_cache)
+        return entry
+
+    def lookup_word(self, raw_word: str, accent: str = "us", lang: str | None = None) -> WordEntry | None:
+        if self._resolve_lookup_lang(raw_word, lang) == "ja":
+            return self.lookup_japanese_word(raw_word, accent)
         clean = re.sub(r"^[^a-zA-Z]+|[^a-zA-Z]+$", "", str(raw_word or "").replace("’", "'").strip()).lower()
         if not clean:
             return None
@@ -701,8 +1137,10 @@ class DictionaryService:
         return entry
 
     # -------------------- Phrase lookup --------------------
-    def lookup_phrase(self, raw_text: str, accent: str = "us") -> WordEntry | None:
+    def lookup_phrase(self, raw_text: str, accent: str = "us", lang: str | None = None) -> WordEntry | None:
         """Look up a multi-word selection and return a phrase-style WordEntry."""
+        if self._resolve_lookup_lang(raw_text, lang) == "ja":
+            return self.lookup_japanese_phrase(raw_text, accent)
         clean = normalize_phrase_text(raw_text)
         word_count = count_phrase_words(clean)
         if not clean or word_count == 0 or len(clean) > MAX_PHRASE_CHARS:
@@ -840,10 +1278,16 @@ class DictionaryService:
         The endpoint accepts a JSON array and answers with one object per input, so a
         whole batch of upcoming subtitles costs a single round trip.
         """
+        return self._translate_microsoft_lang(texts, "en", respect_cooldown)
+
+    def _translate_microsoft_lang(
+        self, texts: list[str], lang: str = "en", respect_cooldown: bool = True
+    ) -> list[str]:
         items = [str(text or "") for text in texts]
         if not items or (respect_cooldown and time.monotonic() < self._edge_cooldown_until):
             return []
-        url = f"{EDGE_TRANSLATE_URL}?from=en&to=zh-Hans&isEnterpriseClient=false"
+        source = "ja" if lang == "ja" else "en"
+        url = f"{EDGE_TRANSLATE_URL}?from={source}&to=zh-Hans&isEnterpriseClient=false"
         try:
             resp = self._client.post(url, json=items, headers={"Content-Type": "application/json"})
         except Exception:
@@ -868,13 +1312,19 @@ class DictionaryService:
             out.append(_sanitize_translation(raw))
         return out
 
-    def _run_provider(self, provider: str, lines: list[str], results: dict[str, str]) -> list[str]:
+    def _run_provider(
+        self, provider: str, lines: list[str], results: dict[str, str], lang: str = "en"
+    ) -> list[str]:
         """Try one provider for the given lines and return the still-untranslated ones."""
         remaining: list[str] = []
+        source_lang = "ja" if lang == "ja" else "en"
         if provider == "microsoft":
             for start in range(0, len(lines), LINE_TX_BATCH_LIMIT):
                 chunk = lines[start : start + LINE_TX_BATCH_LIMIT]
-                translated = self._translate_microsoft(chunk)
+                if source_lang == "en":
+                    translated = self._translate_microsoft(chunk)
+                else:
+                    translated = self._translate_microsoft_lang(chunk, source_lang)
                 if len(translated) != len(chunk):
                     # 请求失败（返回空列表）或长度对不上：整批交给下一个源。
                     remaining.extend(chunk)
@@ -887,7 +1337,10 @@ class DictionaryService:
             return remaining
         if provider == "google":
             for line in lines:
-                cn = _sanitize_translation(self._fetch_google_web(line))
+                if source_lang == "en":
+                    cn = _sanitize_translation(self._fetch_google_web(line))
+                else:
+                    cn = _sanitize_translation(self._fetch_google_web(line, source_lang))
                 if cn:
                     results[line] = cn
                 else:
@@ -896,7 +1349,10 @@ class DictionaryService:
         if time.monotonic() < self._mymemory_cooldown_until:
             return lines
         for line in lines:
-            cn = _sanitize_translation(self._fetch_mymemory(line))
+            if source_lang == "en":
+                cn = _sanitize_translation(self._fetch_mymemory(line))
+            else:
+                cn = _sanitize_translation(self._fetch_mymemory(line, source_lang))
             if cn:
                 results[line] = cn
             else:
@@ -942,16 +1398,21 @@ class DictionaryService:
             )
         return reports
 
-    def translate_line(self, text: str) -> str:
+    @staticmethod
+    def _line_key(clean: str, lang: str) -> str:
+        return clean if lang != "ja" else f"ja:{clean}"
+
+    def translate_line(self, text: str, lang: str = "en") -> str:
         clean = str(text or "").strip()
         if not clean:
             return ""
-        cached = self._line_cache.get(clean)
+        lang_id = "ja" if ja.normalize_lang(lang) == "ja" else "en"
+        cached = self._line_cache.get(self._line_key(clean, lang_id))
         if cached:
             return cached
-        return self.translate_lines([clean]).get(clean, "")
+        return self.translate_lines([clean], lang=lang_id).get(clean, "")
 
-    def translate_lines(self, texts: list[str]) -> dict[str, str]:
+    def translate_lines(self, texts: list[str], lang: str = "en") -> dict[str, str]:
         """Translate several subtitles, batching them into one request per provider.
 
         Returns source line → Chinese for every line that succeeded. Failures are
@@ -959,6 +1420,7 @@ class DictionaryService:
         tick; without that gate a dead endpoint would be hammered every frame and the
         player would never get subtitles for the rest of the video.
         """
+        lang_id = "ja" if ja.normalize_lang(lang) == "ja" else "en"
         results: dict[str, str] = {}
         pending: list[str] = []
         seen: set[str] = set()
@@ -968,11 +1430,12 @@ class DictionaryService:
             if not clean or clean in seen:
                 continue
             seen.add(clean)
-            cached = self._line_cache.get(clean)
+            key = self._line_key(clean, lang_id)
+            cached = self._line_cache.get(key)
             if cached:
                 results[clean] = cached
                 continue
-            if now < self._line_fail_until.get(clean, 0.0):
+            if now < self._line_fail_until.get(key, 0.0):
                 continue
             pending.append(clean)
         if not pending:
@@ -983,8 +1446,8 @@ class DictionaryService:
             return results
 
         with self._line_lock:
-            pending = [line for line in pending if line not in self._line_inflight]
-            self._line_inflight.update(pending)
+            pending = [line for line in pending if self._line_key(line, lang_id) not in self._line_inflight]
+            self._line_inflight.update(self._line_key(line, lang_id) for line in pending)
         if not pending:
             return results
         try:
@@ -994,23 +1457,24 @@ class DictionaryService:
                 if not remaining:
                     break
                 try:
-                    remaining = self._run_provider(provider, remaining, results)
+                    remaining = self._run_provider(provider, remaining, results, lang_id)
                 except Exception:
                     # 单个翻译源内部异常（解析/网络库）不能拖垮整批，继续降级。
                     continue
             for line in pending:
+                key = self._line_key(line, lang_id)
                 translated = results.get(line, "")
                 if translated:
-                    self._remember_line(line, translated)
-                    self._line_fail_until.pop(line, None)
+                    self._remember_line(key, translated)
+                    self._line_fail_until.pop(key, None)
                 else:
-                    self._line_fail_until[line] = time.monotonic() + LINE_FAIL_TTL
+                    self._line_fail_until[key] = time.monotonic() + LINE_FAIL_TTL
             self._prune_line_failures()
             return results
         finally:
             with self._line_lock:
                 for line in pending:
-                    self._line_inflight.discard(line)
+                    self._line_inflight.discard(self._line_key(line, lang_id))
 
     def _prune_line_failures(self) -> None:
         if len(self._line_fail_until) <= 512:

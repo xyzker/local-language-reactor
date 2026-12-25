@@ -9,6 +9,7 @@ from pathlib import Path
 import pysubs2
 from charset_normalizer import from_bytes
 
+from local_language_reactor.dictionary.japanese import KANA_RE, is_japanese_text
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 
 SUBTITLE_EXTENSIONS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
@@ -16,6 +17,11 @@ ASS_OVERRIDE_RE = re.compile(r"\{[^}]*\}")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _is_chinese_only_line(line: str) -> bool:
+    """A line mostly written in Han characters with no kana/Latin (Chinese translation line)."""
+    return bool(CJK_RE.search(line)) and not LATIN_RE.search(line) and not KANA_RE.search(line)
 
 
 def decode_subtitle_bytes(raw: bytes) -> str:
@@ -49,12 +55,37 @@ def clean_subtitle_line(raw: str) -> str:
 
 
 def split_bilingual_lines(cleaned: str) -> tuple[str, str]:
-    """Separate bilingual cues into `(english_text, chinese_text)` when both are present."""
+    """Separate bilingual cues into `(original_text, chinese_text)` when both are present.
+
+    Handles English + Chinese (the original use) and Japanese + Chinese.  Japanese is
+    distinguished by kana; Chinese translation lines are Han-only without kana.  For
+    kana-less Japanese lines that appear *before* the first kana line, they are treated as
+    part of the Japanese original rather than as a Chinese translation.
+    """
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     if not lines:
         return "", ""
     if len(lines) == 1:
         return lines[0], ""
+
+    kana_indices = [i for i, ln in enumerate(lines) if KANA_RE.search(ln)]
+    if kana_indices:
+        first_kana = kana_indices[0]
+        ja_lines: list[str] = []
+        zh_lines: list[str] = []
+        for i, ln in enumerate(lines):
+            if KANA_RE.search(ln):
+                ja_lines.append(ln)
+            elif _is_chinese_only_line(ln) or (CJK_RE.search(ln) and not LATIN_RE.search(ln)):
+                if i < first_kana:
+                    ja_lines.append(ln)
+                else:
+                    zh_lines.append(ln)
+            else:
+                ja_lines.append(ln)
+        primary = "".join(ja_lines)
+        secondary = " ".join(zh_lines)
+        return primary, secondary
 
     en_lines: list[str] = []
     cn_lines: list[str] = []
@@ -74,10 +105,10 @@ def split_bilingual_lines(cleaned: str) -> tuple[str, str]:
 
 
 def cue_is_bilingual(cue: SubtitleCue) -> bool:
-    """Return True when one cue carries both Chinese and English text."""
+    """Return True when one cue carries both original (EN/JA) and Chinese text."""
     text = cue.text or ""
     secondary = cue.secondary_text or ""
-    if secondary and CJK_RE.search(secondary) and LATIN_RE.search(text):
+    if secondary and CJK_RE.search(secondary) and (LATIN_RE.search(text) or KANA_RE.search(text)):
         return True
     return bool(CJK_RE.search(text) and LATIN_RE.search(text))
 
@@ -124,11 +155,11 @@ def _dedupe_adjacent_cues(cues: list[SubtitleCue]) -> list[SubtitleCue]:
                 if cue.secondary_text and not prev.secondary_text:
                     prev.secondary_text = cue.secondary_text
                 continue
-            # If one is Chinese-only and one is English-only at exact same timestamp, pair them
-            if CJK_RE.search(cue.text) and not LATIN_RE.search(cue.text) and LATIN_RE.search(prev.text):
+            # If one is Chinese-only and one is English/Japanese at exact same timestamp, pair them
+            if _is_chinese_only_line(cue.text) and (LATIN_RE.search(prev.text) or KANA_RE.search(prev.text)):
                 prev.secondary_text = (prev.secondary_text + " " + cue.text).strip()
                 continue
-            if CJK_RE.search(prev.text) and not LATIN_RE.search(prev.text) and LATIN_RE.search(cue.text):
+            if _is_chinese_only_line(prev.text) and (LATIN_RE.search(cue.text) or KANA_RE.search(cue.text)):
                 prev.secondary_text = prev.text
                 prev.text = cue.text
                 continue
@@ -215,8 +246,19 @@ def discover_local_subtitles(video_path: str | Path) -> list[SubtitleTrack]:
 
 def _guess_language_from_name(filename: str) -> str:
     lower = filename.lower()
+    if any(tag in lower for tag in (".ja", "_ja", ".jpn", "_jpn", "japanese", "日本語", "日语", "日字")):
+        return "ja"
     if any(tag in lower for tag in (".en", "_en", "eng", "english")):
         return "en"
     if any(tag in lower for tag in (".zh", ".chs", ".cht", "chi", "chn", "中英", "双语")):
         return "bilingual"
     return "unknown"
+
+
+def detect_language_from_cues(cues: list[SubtitleCue]) -> str:
+    """Detect whether a parsed subtitle list is English or Japanese from its text."""
+    if not cues:
+        return "en"
+    sample = " ".join((cue.text or "") for cue in cues[:80])[:5000]
+    return "ja" if is_japanese_text(sample) else "en"
+

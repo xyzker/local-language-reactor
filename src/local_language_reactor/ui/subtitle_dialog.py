@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -39,16 +40,25 @@ from local_language_reactor.subtitles.calibrator import (
     shift_cues,
     two_point_calibrate,
 )
+from local_language_reactor.subtitles.generator import (
+    DEFAULT_WHISPER_MODEL,
+    WHISPER_DEVICE_CHOICES,
+    WHISPER_MODEL_CHOICES,
+    SubtitleGenerationCancelled,
+    generate_subtitles_for_video,
+    is_faster_whisper_available,
+    language_label,
+)
 from local_language_reactor.subtitles.models import SubtitleCue, SubtitleSearchResult, SubtitleTrack
 from local_language_reactor.subtitles.parser import save_subtitle_file
 from local_language_reactor.subtitles.searcher import SubtitleSearcher, suggest_search_query
 
 
 class SubtitleStudioDialog(QDialog):
-    """Unified dialog for searching, downloading, loading, and calibrating subtitles."""
+    """Unified dialog for searching, downloading, loading, generating, and calibrating subtitles."""
 
     SEARCH_HINT = (
-        "支持：OpenSubtitles(免Key) + 迅雷/射手指纹 + YTS-Subs + ASSRT，"
+        "支持：OpenSubtitles(免Key) + 迅雷/射手指纹 + YTS-Subs + ASSRT（英语 / 日语 / 中文 / 中英双语），"
         "在设置中填 Key 可解锁 OpenSubtitles v1 / SubDL"
     )
     BILINGUAL_HINT = (
@@ -57,8 +67,12 @@ class SubtitleStudioDialog(QDialog):
     )
     _search_finished = Signal(int, list, list, str)  # seq, results, notes, error
     _download_finished = Signal(list, str)  # downloaded_paths, error
+    _gen_progress = Signal(object)  # dict: status / fraction / text
+    _gen_finished = Signal(object)  # dict: ok / path / language / cues / cancelled / error
 
     subtitle_files_downloaded = Signal(list)  # list[Path]
+    generated_subtitle_ready = Signal(str, str)  # path, language
+    generation_settings_changed = Signal(object)  # AppSettings
     local_file_requested = Signal(str)
     track_activate_requested = Signal(int)
     rescan_tracks_requested = Signal()
@@ -95,9 +109,13 @@ class SubtitleStudioDialog(QDialog):
         self._work_cues: list[SubtitleCue] = []
         self._anchor1: tuple[int, int] | None = None  # (cue_idx, target_video_ms)
         self._anchor2: tuple[int, int] | None = None
+        self._gen_cancel_event = None
+        self._gen_running = False
 
         self._search_finished.connect(self._on_search_finished)
         self._download_finished.connect(self._on_download_finished)
+        self._gen_progress.connect(self._on_gen_progress)
+        self._gen_finished.connect(self._on_gen_finished)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -107,7 +125,8 @@ class SubtitleStudioDialog(QDialog):
         self._tabs.addTab(self._build_search_tab(), "🔍 搜索与下载")
         self._tabs.addTab(self._build_local_tab(), "📂 本地与内嵌轨道")
         self._tabs.addTab(self._build_calibrate_tab(), "⏱ 字幕校准")
-        self._tabs.setCurrentIndex(max(0, min(2, initial_tab)))
+        self._tabs.addTab(self._build_generate_tab(), "🎙 生成字幕 (Whisper)")
+        self._tabs.setCurrentIndex(max(0, min(3, initial_tab)))
         root.addWidget(self._tabs, 1)
 
         self._time_timer = QTimer(self)
@@ -127,7 +146,7 @@ class SubtitleStudioDialog(QDialog):
             self._save_next_to_video_chk.setEnabled(True)
         else:
             self._last_video_path = ""
-            self._video_hint_lbl.setText("未加载视频（可输入电影/剧集英文名搜索下载字幕）")
+            self._video_hint_lbl.setText("未加载视频（可输入电影/剧集名称搜索下载字幕）")
             self._save_next_to_video_chk.setEnabled(False)
 
         self._refresh_tracks_table()
@@ -135,6 +154,7 @@ class SubtitleStudioDialog(QDialog):
         self._orig_cues = clone_cues(orig)
         self._work_cues = clone_cues(curr)
         self._refresh_cal_table()
+        self._update_gen_output_hint()
 
     # -------------------- Tab 1: Search & Download --------------------
     def _build_search_tab(self) -> QWidget:
@@ -156,6 +176,7 @@ class SubtitleStudioDialog(QDialog):
         self._lang_combo = QComboBox()
         self._lang_combo.addItem("全部语言", "all")
         self._lang_combo.addItem("英文 (EN)", "en")
+        self._lang_combo.addItem("日语 (JA)", "ja")
         self._lang_combo.addItem("中文 / 双语", "zh")
         self._lang_combo.addItem("中英双语 (已验证)", "bilingual")
         self._lang_combo.currentIndexChanged.connect(self._on_lang_changed)
@@ -431,7 +452,12 @@ class SubtitleStudioDialog(QDialog):
             self._tracks_table.insertRow(row)
             self._tracks_table.setItem(row, 0, QTableWidgetItem("✔ 当前" if i == current_idx else ""))
             self._tracks_table.setItem(row, 1, QTableWidgetItem(tr.title))
-            src_label = {"external": "本地文件", "embedded": "内嵌轨道", "downloaded": "在线下载"}.get(tr.source, tr.source)
+            src_label = {
+                "external": "本地文件",
+                "embedded": "内嵌轨道",
+                "downloaded": "在线下载",
+                "generated": "Whisper 生成",
+            }.get(tr.source, tr.source)
             self._tracks_table.setItem(row, 2, QTableWidgetItem(src_label))
             self._tracks_table.setItem(row, 3, QTableWidgetItem(str(len(tr.cues))))
             self._tracks_table.setItem(row, 4, QTableWidgetItem(tr.file_path or tr.track_id))
@@ -702,3 +728,263 @@ class SubtitleStudioDialog(QDialog):
         if self._work_cues and self._orig_cues:
             d0 = self._work_cues[0].start_ms - self._orig_cues[0].start_ms
             self._cal_summary_lbl.setText(f"共 {len(self._work_cues)} 句（首句相对原轴 {d0:+d} ms）")
+
+    # -------------------- Tab 4: Local Subtitle Generation (Whisper) --------------------
+    def _build_generate_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "使用本地 faster-whisper 从视频音轨自动生成字幕，支持日语与英语（可自动检测）。"
+            "首次使用某个模型会自动下载（small 约 460MB，large-v3 约 3GB），之后可离线使用；"
+            "无需另装 ffmpeg。生成的字幕会保存为同目录 <视频名>.whisper.<语言>.srt 并自动加载。"
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        lay.addWidget(intro)
+
+        self._gen_avail_lbl = QLabel()
+        self._gen_avail_lbl.setWordWrap(True)
+        if is_faster_whisper_available():
+            self._gen_avail_lbl.setText("✅ 已安装 faster-whisper（本地语音识别可用）")
+            self._gen_avail_lbl.setStyleSheet("color: #4ade80; font-size: 11.5px;")
+        else:
+            self._gen_avail_lbl.setText(
+                "⚠ 未检测到 faster-whisper：请在项目目录执行  "
+                "uv pip install --python .venv\\Scripts\\python.exe faster-whisper"
+            )
+            self._gen_avail_lbl.setStyleSheet("color: #fbbf24; font-size: 11.5px;")
+        lay.addWidget(self._gen_avail_lbl)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+
+        self._gen_lang_combo = QComboBox()
+        self._gen_lang_combo.addItem("自动检测（英语 / 日语）", "auto")
+        self._gen_lang_combo.addItem("日语 (日本語)", "ja")
+        self._gen_lang_combo.addItem("英语 (English)", "en")
+
+        self._gen_model_combo = QComboBox()
+        model_labels = {
+            "tiny": "tiny（最快，质量一般，约 75MB）",
+            "base": "base（较快，约 140MB）",
+            "small": "small（推荐默认，约 460MB）",
+            "medium": "medium（质量高，约 1.5GB）",
+            "large-v3": "large-v3（日语最佳，约 3GB）",
+            "large-v3-turbo": "large-v3-turbo（更快更省显存，约 1.6GB）",
+        }
+        for model_name in WHISPER_MODEL_CHOICES:
+            self._gen_model_combo.addItem(model_labels.get(model_name, model_name), model_name)
+        current_model = self._settings.whisper_model or DEFAULT_WHISPER_MODEL
+        idx = self._gen_model_combo.findData(current_model)
+        self._gen_model_combo.setCurrentIndex(idx if idx >= 0 else self._gen_model_combo.findData(DEFAULT_WHISPER_MODEL))
+
+        self._gen_device_combo = QComboBox()
+        for dev_value, dev_label in WHISPER_DEVICE_CHOICES:
+            self._gen_device_combo.addItem(dev_label, dev_value)
+        dev_idx = self._gen_device_combo.findData(self._settings.whisper_device or "auto")
+        self._gen_device_combo.setCurrentIndex(dev_idx if dev_idx >= 0 else 0)
+
+        self._gen_save_next_chk = QCheckBox("保存到视频同目录（否则保存到应用数据目录）")
+        self._gen_save_next_chk.setChecked(True)
+        self._gen_save_next_chk.toggled.connect(lambda _v: self._update_gen_output_hint())
+
+        self._gen_output_hint = QLabel()
+        self._gen_output_hint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        self._gen_output_hint.setWordWrap(True)
+
+        form.addWidget(QLabel("识别语言："), 0, 0)
+        form.addWidget(self._gen_lang_combo, 0, 1)
+        form.addWidget(QLabel("Whisper 模型："), 1, 0)
+        form.addWidget(self._gen_model_combo, 1, 1)
+        form.addWidget(QLabel("计算设备："), 2, 0)
+        form.addWidget(self._gen_device_combo, 2, 1)
+        form.addWidget(QLabel("输出位置："), 3, 0)
+        form.addWidget(self._gen_save_next_chk, 3, 1)
+        form.setColumnStretch(1, 1)
+        lay.addLayout(form)
+        lay.addWidget(self._gen_output_hint)
+
+        action_row = QHBoxLayout()
+        self._btn_gen_start = QPushButton("🎙 开始生成字幕")
+        self._btn_gen_start.setObjectName("primaryBtn")
+        self._btn_gen_start.clicked.connect(self._start_generation)
+        self._btn_gen_cancel = QPushButton("取消")
+        self._btn_gen_cancel.setEnabled(False)
+        self._btn_gen_cancel.clicked.connect(self._cancel_generation)
+        action_row.addWidget(self._btn_gen_start)
+        action_row.addWidget(self._btn_gen_cancel)
+        action_row.addStretch(1)
+        lay.addLayout(action_row)
+
+        self._gen_progress_bar = QProgressBar()
+        self._gen_progress_bar.setRange(0, 100)
+        self._gen_progress_bar.setValue(0)
+        self._gen_progress_bar.setTextVisible(True)
+        lay.addWidget(self._gen_progress_bar)
+
+        self._gen_status_lbl = QLabel("选择语言与模型后点击「开始生成字幕」。")
+        self._gen_status_lbl.setWordWrap(True)
+        self._gen_status_lbl.setStyleSheet("color: #7dd3fc; font-size: 12px;")
+        lay.addWidget(self._gen_status_lbl)
+
+        self._gen_preview_lbl = QLabel("")
+        self._gen_preview_lbl.setWordWrap(True)
+        self._gen_preview_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        lay.addWidget(self._gen_preview_lbl)
+
+        note = QLabel(
+            "提示：日语准确率建议使用 medium / large-v3 / large-v3-turbo；"
+            "有 NVIDIA 显卡时可在「计算设备」选 GPU（需系统安装 CUDA/cuDNN，失败会自动回退 CPU）。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #64748b; font-size: 11px;")
+        lay.addWidget(note)
+        lay.addStretch(1)
+        return tab
+
+    def _update_gen_output_hint(self) -> None:
+        hint = getattr(self, "_gen_output_hint", None)
+        if hint is None:
+            return
+        vp = self._get_video_path()
+        if not vp:
+            hint.setText("尚未打开视频；生成的字幕文件名形如 视频名.whisper.ja.srt / 视频名.whisper.en.srt")
+            return
+        target_dir = Path(vp).parent if self._gen_save_next_chk.isChecked() else self._download_fallback_dir
+        model = self._gen_model_combo.currentData() or DEFAULT_WHISPER_MODEL
+        lang = self._gen_lang_combo.currentData() or "auto"
+        lang_tag = "ja/en" if lang == "auto" else lang
+        hint.setText(f"输出路径示例：{target_dir / (Path(vp).stem + '.whisper.' + lang_tag + '.srt')}（模型：{model}）")
+
+    def _start_generation(self) -> None:
+        if self._gen_running:
+            return
+        vp = self._get_video_path()
+        if not vp:
+            QMessageBox.information(self, "提示", "请先打开一个本地视频文件，再从视频音轨生成字幕。")
+            return
+        if not Path(vp).is_file():
+            QMessageBox.warning(self, "提示", f"视频文件不存在：\n{vp}")
+            return
+
+        language = str(self._gen_lang_combo.currentData() or "auto")
+        model_size = str(self._gen_model_combo.currentData() or DEFAULT_WHISPER_MODEL)
+        device = str(self._gen_device_combo.currentData() or "auto")
+        save_next = self._gen_save_next_chk.isChecked()
+        output_dir = Path(vp).parent if save_next else self._download_fallback_dir
+
+        # Remember last used generation choices in the shared AppSettings.
+        self._settings.whisper_model = model_size
+        self._settings.whisper_device = device
+        self.generation_settings_changed.emit(self._settings)
+
+        self._gen_running = True
+        self._gen_cancel_event = threading.Event()
+        self._btn_gen_start.setEnabled(False)
+        self._btn_gen_cancel.setEnabled(True)
+        self._gen_progress_bar.setValue(0)
+        self._gen_preview_lbl.setText("")
+        self._gen_status_lbl.setText("准备生成字幕（首次使用该模型会自动下载，请耐心等待）...")
+        self._tabs.setCurrentIndex(3)
+
+        cancel_event = self._gen_cancel_event
+
+        def _worker() -> None:
+            try:
+                result = generate_subtitles_for_video(
+                    vp,
+                    language=language,
+                    model_size=model_size,
+                    device=device,
+                    output_dir=output_dir,
+                    progress_callback=lambda frac, text, dur: self._gen_progress.emit(
+                        {"fraction": frac, "text": text, "duration_ms": dur}
+                    ),
+                    status_callback=lambda msg: self._gen_progress.emit({"status": msg}),
+                    cancel_event=cancel_event,
+                )
+                self._gen_finished.emit(
+                    {
+                        "ok": True,
+                        "path": str(result.output_path or ""),
+                        "language": result.language,
+                        "cues": len(result.cues),
+                    }
+                )
+            except SubtitleGenerationCancelled as exc:
+                self._gen_finished.emit({"ok": False, "cancelled": True, "error": str(exc)})
+            except Exception as exc:
+                self._gen_finished.emit({"ok": False, "error": str(exc)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cancel_generation(self) -> None:
+        if self._gen_cancel_event is not None and self._gen_running:
+            self._gen_cancel_event.set()
+            self._btn_gen_cancel.setEnabled(False)
+            self._gen_status_lbl.setText("正在取消字幕生成（等待当前片段处理结束）...")
+
+    def _on_gen_progress(self, info: object) -> None:
+        if not isinstance(info, dict):
+            return
+        status = str(info.get("status") or "")
+        if status:
+            self._gen_status_lbl.setText(status)
+            self._gen_progress_bar.setRange(0, 0)  # indeterminate while loading model
+        if "fraction" in info:
+            frac = max(0.0, min(1.0, float(info.get("fraction") or 0.0)))
+            if self._gen_progress_bar.maximum() == 0:
+                self._gen_progress_bar.setRange(0, 100)
+            self._gen_progress_bar.setValue(int(round(frac * 100)))
+            text = str(info.get("text") or "").strip()
+            if text:
+                self._gen_preview_lbl.setText(f"最近识别：{text[-120:]}")
+            if self._gen_progress_bar.maximum() == 0:
+                self._gen_progress_bar.setValue(int(round(frac * 100)))
+
+    def _on_gen_finished(self, info: object) -> None:
+        self._gen_running = False
+        self._gen_cancel_event = None
+        self._btn_gen_start.setEnabled(True)
+        self._btn_gen_cancel.setEnabled(False)
+        if self._gen_progress_bar.maximum() == 0:
+            self._gen_progress_bar.setRange(0, 100)
+        if not isinstance(info, dict):
+            return
+        if info.get("cancelled"):
+            self._gen_progress_bar.setValue(0)
+            self._gen_status_lbl.setText("已取消字幕生成。")
+            return
+        error = str(info.get("error") or "")
+        if error:
+            self._gen_progress_bar.setValue(0)
+            self._gen_status_lbl.setText(f"生成失败：{error}")
+            QMessageBox.warning(self, "字幕生成失败", error)
+            return
+        self._gen_progress_bar.setValue(100)
+        path = str(info.get("path") or "")
+        lang = str(info.get("language") or "")
+        cues_n = int(info.get("cues") or 0)
+        self._gen_status_lbl.setText(
+            f"✅ 已生成 {cues_n} 句{language_label(lang)}字幕并加载：{path}"
+        )
+        if path and Path(path).is_file():
+            self.generated_subtitle_ready.emit(path, lang)
+            self.refresh_state()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        timer = getattr(self, "_time_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+
+    def closeEvent(self, event) -> None:
+        timer = getattr(self, "_time_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._cancel_generation()
+        super().closeEvent(event)

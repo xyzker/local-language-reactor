@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from local_language_reactor.dictionary.japanese import is_japanese_text
 from local_language_reactor.dictionary.service import WordEntry
+from local_language_reactor.dictionary.tokenizer import count_phrase_words
 from local_language_reactor.ui import enable_mouse_tracking
 
 MAX_TOOLTIP_EXAMPLES = 2
@@ -430,6 +432,9 @@ class DictionaryTooltip(QFrame):
                 "cache": "本地缓存",
                 "fallback": "基础释义",
                 "phrase": "短语翻译",
+                "ja": "日语词典",
+                "ja-grammar": "日语语法词条",
+                "ja-phrase": "日语短语翻译",
             }
             if self._is_phrase:
                 state_hint = "移开自动关闭"
@@ -484,9 +489,14 @@ class DictionaryTooltip(QFrame):
         self._word_lbl.style().polish(self._word_lbl)
         self._configure_header_word()
         entry = self._entry
+        is_ja = bool(entry and entry.lang == "ja") or is_japanese_text(
+            self._word or self._display_word
+        )
 
         if self._is_phrase:
-            phrase_count = (entry.word_count if entry else 0) or max(1, len(self._word.split()))
+            phrase_count = (entry.word_count if entry else 0) or max(
+                1, count_phrase_words(self._display_word or self._word)
+            )
             self._lemma_lbl.setText(f"短语 · {phrase_count} 词")
             self._lemma_lbl.show()
         elif entry and entry.lemma:
@@ -495,14 +505,24 @@ class DictionaryTooltip(QFrame):
         else:
             self._lemma_lbl.hide()
 
-        accent_tag = "英" if self._accent == "uk" else "美"
+        accent_tag = "日" if is_ja else ("英" if self._accent == "uk" else "美")
         if self._is_phrase:
             ipa_txt = "查询短语释义中..." if loading else "朗读短语"
+        elif entry and (entry.reading or entry.phonetic):
+            reading_text = entry.reading or entry.phonetic
+            ipa_txt = reading_text
         else:
-            ipa_txt = entry.phonetic if (entry and entry.phonetic) else ("查询音标中..." if loading else "点击朗读")
+            ipa_txt = ("查询读音中..." if is_ja else "查询音标中...") if loading else "点击朗读"
         self._speak_btn.setText(f"🔊 {accent_tag}  {ipa_txt}")
 
-        if not self._is_phrase and entry and entry.phonetic_us and entry.phonetic_uk and entry.phonetic_us != entry.phonetic_uk:
+        if (
+            not self._is_phrase
+            and not is_ja
+            and entry
+            and entry.phonetic_us
+            and entry.phonetic_uk
+            and entry.phonetic_us != entry.phonetic_uk
+        ):
             alt_text = f"美 {entry.phonetic_us}" if self._accent == "uk" else f"英 {entry.phonetic_uk}"
             self._alt_ipa_lbl.setText(alt_text)
             self._alt_ipa_lbl.show()
@@ -514,7 +534,13 @@ class DictionaryTooltip(QFrame):
         inner_body_w = CARD_WIDTH - 30 - 16  # body_w minus right scroll padding
 
         if loading and entry is None:
-            lbl = QLabel("正在查询短语释义与双语例句..." if self._is_phrase else "正在查询完整中文释义、音标与例句...")
+            if self._is_phrase:
+                loading_txt = "正在查询短语释义与双语例句..."
+            elif is_ja:
+                loading_txt = "正在查询中文释义、读音与例句..."
+            else:
+                loading_txt = "正在查询完整中文释义、音标与例句..."
+            lbl = QLabel(loading_txt)
             lbl.setStyleSheet("color: #94a3b8; font-size: 12.5px; padding: 6px 0;")
             lbl.show()
             self._body_layout.addWidget(lbl)

@@ -13,6 +13,8 @@ import httpx
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
+from local_language_reactor.dictionary.japanese import is_japanese_text
+
 try:
     from PySide6.QtTextToSpeech import QTextToSpeech
 except Exception:
@@ -109,13 +111,19 @@ class PronunciationPlayer(QObject):
 
         self._current_tts_fallback = (seq, clean, accent, rate)
 
+        is_ja = is_japanese_text(clean)
         urls: list[str] = []
         if audio_url:
             urls.append(audio_url)
-        voice_type = 1 if accent == "uk" else 2
-        youdao_url = f"https://dict.youdao.com/dictvoice?audio={quote(clean)}&type={voice_type}"
-        if youdao_url not in urls:
-            urls.append(youdao_url)
+        if is_ja:
+            ja_url = f"https://dict.youdao.com/dictvoice?audio={quote(clean)}&le=jap"
+            if ja_url not in urls:
+                urls.append(ja_url)
+        else:
+            voice_type = 1 if accent == "uk" else 2
+            youdao_url = f"https://dict.youdao.com/dictvoice?audio={quote(clean)}&type={voice_type}"
+            if youdao_url not in urls:
+                urls.append(youdao_url)
 
         thread = threading.Thread(
             target=self._download_and_play,
@@ -162,10 +170,11 @@ class PronunciationPlayer(QObject):
         self._speak_tts(text, accent, rate)
 
     def _speak_tts(self, text: str, accent: str, rate: float) -> None:
+        is_ja = is_japanese_text(text)
         if self._tts is not None:
             try:
                 voices = self._tts.availableVoices()
-                target_lang = "en_GB" if accent == "uk" else "en_US"
+                target_lang = "ja_JP" if is_ja else ("en_GB" if accent == "uk" else "en_US")
                 selected = None
                 for v in voices:
                     loc = v.locale().name()
@@ -173,16 +182,22 @@ class PronunciationPlayer(QObject):
                         selected = v
                         break
                 if selected is None:
+                    prefix = "ja" if is_ja else "en"
                     for v in voices:
-                        if v.locale().name().lower().startswith("en"):
+                        if v.locale().name().lower().startswith(prefix):
                             selected = v
                             break
                 if selected is not None:
                     self._tts.setVoice(selected)
-                # Qt rate range is [-1.0, 1.0]
-                self._tts.setRate(max(-0.8, min(0.8, (rate - 1.0) * 0.9)))
-                self._tts.say(text)
-                return
+                    # Qt rate range is [-1.0, 1.0]
+                    self._tts.setRate(max(-0.8, min(0.8, (rate - 1.0) * 0.9)))
+                    self._tts.say(text)
+                    return
+                if not is_ja:
+                    # Qt rate range is [-1.0, 1.0]
+                    self._tts.setRate(max(-0.8, min(0.8, (rate - 1.0) * 0.9)))
+                    self._tts.say(text)
+                    return
             except Exception:
                 pass
 
@@ -190,18 +205,25 @@ class PronunciationPlayer(QObject):
         if sys.platform == "win32":
             threading.Thread(
                 target=self._speak_windows_sapi,
-                args=(text, rate),
+                args=(text, rate, "ja" if is_ja else "en"),
                 daemon=True,
             ).start()
 
     @staticmethod
-    def _speak_windows_sapi(text: str, rate: float) -> None:
+    def _speak_windows_sapi(text: str, rate: float, lang: str = "en") -> None:
         safe = text.replace("'", " ")
         sapi_rate = max(-5, min(5, round((rate - 1.0) * 5)))
+        select_voice = ""
+        if lang == "ja":
+            select_voice = (
+                "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ja*' } "
+                "| Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+            )
         ps = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            f"$s.Rate = {sapi_rate}; "
+            + select_voice
+            + f"$s.Rate = {sapi_rate}; "
             f"$s.Speak('{safe}')"
         )
         try:

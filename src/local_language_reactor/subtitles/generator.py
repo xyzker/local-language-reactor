@@ -1,0 +1,501 @@
+"""Local speech-to-text subtitle generation for video files using faster-whisper.
+
+Uses the open-source `faster-whisper` project (https://github.com/SYSTRAN/faster-whisper),
+which runs Whisper models through CTranslate2 and decodes video/audio with PyAV, so no
+external ffmpeg installation is needed.  Both Japanese and English are supported, with
+optional automatic language detection.  The model is downloaded from Hugging Face the
+first time a given size is used and then runs offline.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import sysconfig
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from local_language_reactor.subtitles.models import SubtitleCue
+from local_language_reactor.subtitles.parser import save_subtitle_file
+
+SUPPORTED_LANGUAGES: tuple[str, ...] = ("en", "ja")
+LANGUAGE_LABELS: dict[str, str] = {"en": "英语", "ja": "日语", "auto": "自动检测"}
+WHISPER_MODEL_CHOICES: tuple[str, ...] = (
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large-v3",
+    "large-v3-turbo",
+)
+DEFAULT_WHISPER_MODEL = "small"
+DEFAULT_WHISPER_DEVICE = "auto"
+# Set once CUDA fails at transcribe time (most commonly missing cuBLAS/cuDNN DLLs).
+# Later 'auto'/'cuda' loads then go straight to CPU in the same app session.
+_CUDA_RUNTIME_FAILED = False
+WHISPER_DEVICE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("auto", "自动（优先 GPU）"),
+    ("cuda", "GPU (CUDA)"),
+    ("cpu", "CPU"),
+)
+
+ProgressCallback = Callable[[float, str, int], None]
+StatusCallback = Callable[[str], None]
+
+_NVIDIA_DLL_HANDLES: list[Any] = []
+_NVIDIA_DLL_DIRS: list[str] = []
+_NVIDIA_DLL_REGISTERED = False
+
+
+def register_nvidia_dll_dirs() -> list[str]:
+    """Make pip-installed CUDA/cuDNN DLLs discoverable by CTranslate2 on Windows.
+
+    Installing ``nvidia-cublas-cu12`` / ``nvidia-cudnn-cu12`` drops ``cublas64_12.dll``
+    and the cuDNN 9 libraries under ``site-packages/nvidia/*/bin`` rather than in the
+    system PATH.  CTranslate2 loads them lazily, so adding those folders to both the
+    process DLL search path and PATH lets GPU transcription work without a system-wide
+    CUDA Toolkit install or administrator rights.  Returns the registered directories.
+    """
+    global _NVIDIA_DLL_REGISTERED
+    if _NVIDIA_DLL_REGISTERED:
+        return list(_NVIDIA_DLL_DIRS)
+    _NVIDIA_DLL_REGISTERED = True
+
+    candidate_roots: list[Path] = []
+    for key in ("purelib", "platlib"):
+        base = sysconfig.get_paths().get(key)
+        if base:
+            candidate_roots.append(Path(base) / "nvidia")
+    candidate_roots.append(Path(sys.prefix) / "Lib" / "site-packages" / "nvidia")
+
+    dirs: list[str] = []
+    seen: set[str] = set()
+    for root in candidate_roots:
+        try:
+            if not root.is_dir():
+                continue
+            for sub in sorted(root.iterdir()):
+                bin_dir = sub / "bin"
+                if bin_dir.is_dir():
+                    resolved = str(bin_dir.resolve())
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        dirs.append(resolved)
+        except Exception:
+            continue
+
+    if not dirs:
+        return []
+    if sys.platform == "win32":
+        for folder in dirs:
+            try:
+                _NVIDIA_DLL_HANDLES.append(os.add_dll_directory(folder))
+            except Exception:
+                pass
+        os.environ["PATH"] = os.pathsep.join(dirs) + os.pathsep + os.environ.get("PATH", "")
+    _NVIDIA_DLL_DIRS.extend(dirs)
+    return list(_NVIDIA_DLL_DIRS)
+
+
+class SubtitleGenerationError(RuntimeError):
+    """Raised when local subtitle generation cannot run or fails."""
+
+
+class SubtitleGenerationCancelled(SubtitleGenerationError):
+    """Raised when the user cancels an in-progress subtitle generation."""
+
+
+@dataclass(slots=True)
+class GenerationResult:
+    """Result of transcribing one video into timed subtitle cues."""
+
+    cues: list[SubtitleCue]
+    language: str
+    duration_ms: int = 0
+    model: str = DEFAULT_WHISPER_MODEL
+    device: str = DEFAULT_WHISPER_DEVICE
+    output_path: Path | None = None
+
+
+def is_faster_whisper_available() -> bool:
+    """Return True when the optional faster-whisper package can be imported."""
+    register_nvidia_dll_dirs()
+    try:
+        import faster_whisper  # noqa: F401  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    return True
+
+
+def normalize_generation_language(lang: str | None) -> str:
+    """Normalize a language option to 'auto', 'ja', or 'en'."""
+    value = str(lang or "auto").strip().lower()
+    if value in ("", "auto", "detect", "自动"):
+        return "auto"
+    if value in ("ja", "jp", "jpn", "japanese", "日本語", "日"):
+        return "ja"
+    if value in ("en", "eng", "english", "英语"):
+        return "en"
+    raise SubtitleGenerationError(
+        f"不支持的识别语言：{lang!s}。当前仅支持英语 (en)、日语 (ja) 或自动检测 (auto)。"
+    )
+
+
+def language_label(lang: str) -> str:
+    return LANGUAGE_LABELS.get(str(lang).lower(), str(lang))
+
+
+def _segment_value(seg: Any, key: str, default: Any = None) -> Any:
+    if isinstance(seg, dict):
+        return seg.get(key, default)
+    return getattr(seg, key, default)
+
+
+def _clean_segment_text(raw: Any) -> str:
+    text = str(raw or "")
+    text = text.replace("\u3000", " ").strip()
+    return " ".join(text.split())
+
+
+def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
+    """Convert faster-whisper segments (objects or dicts) into clean non-overlapping cues.
+
+    Times are in seconds on faster-whisper segments; zero/negative duration segments are
+    dropped, very short cues get a 200 ms minimum, and overlap with the next cue is trimmed
+    so the player's cue lookup never prefers a stale line.
+    """
+    cues: list[SubtitleCue] = []
+    for seg in segments or []:
+        text = _clean_segment_text(_segment_value(seg, "text", ""))
+        if not text:
+            continue
+        try:
+            start = float(_segment_value(seg, "start", 0.0) or 0.0)
+            end = float(_segment_value(seg, "end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        start_ms = max(0, int(round(start * 1000)))
+        end_ms = max(start_ms + 200, int(round(end * 1000)))
+        cues.append(SubtitleCue(start_ms=start_ms, end_ms=end_ms, text=text))
+
+    cues.sort(key=lambda c: (c.start_ms, c.end_ms))
+    cleaned: list[SubtitleCue] = []
+    for cue in cues:
+        if cleaned:
+            prev = cleaned[-1]
+            if cue.start_ms == prev.start_ms and cue.text == prev.text:
+                prev.end_ms = max(prev.end_ms, cue.end_ms)
+                continue
+            if prev.end_ms > cue.start_ms:
+                prev.end_ms = max(prev.start_ms + 150, cue.start_ms - 20)
+            if prev.end_ms <= prev.start_ms:
+                prev.end_ms = prev.start_ms + 150
+        cleaned.append(cue)
+    return cleaned
+
+
+def _require_faster_whisper():
+    register_nvidia_dll_dirs()
+    try:
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+    except Exception as exc:  # pragma: no cover - exercised only when dependency missing
+        raise SubtitleGenerationError(
+            "未安装 faster-whisper，无法生成本地字幕。\n"
+            "请在项目目录执行：\n"
+            "  uv pip install --python .venv\\Scripts\\python.exe faster-whisper\n"
+            "（或 .venv\\Scripts\\python.exe -m pip install faster-whisper）\n"
+            f"原始错误：{exc}"
+        ) from exc
+    return WhisperModel
+
+
+def _cuda_device_count() -> int:
+    register_nvidia_dll_dirs()
+    try:
+        import ctranslate2  # type: ignore[import-not-found]
+
+        return int(ctranslate2.get_cuda_device_count())
+    except Exception:
+        return 0
+
+
+def load_whisper_model(
+    model_size: str = DEFAULT_WHISPER_MODEL,
+    device: str = DEFAULT_WHISPER_DEVICE,
+) -> tuple[Any, str]:
+    """Load a WhisperModel, preferring CUDA for 'auto' and falling back to CPU int8."""
+    WhisperModel = _require_faster_whisper()
+    requested = str(device or "auto").strip().lower()
+    if requested not in ("auto", "cuda", "cpu"):
+        requested = "auto"
+
+    attempts: list[tuple[str, str]] = []
+    if requested == "auto":
+        if not _CUDA_RUNTIME_FAILED and _cuda_device_count() > 0:
+            attempts.append(("cuda", "float16"))
+        attempts.append(("cpu", "int8"))
+    elif requested == "cuda":
+        if not _CUDA_RUNTIME_FAILED:
+            attempts.append(("cuda", "float16"))
+        attempts.append(("cpu", "int8"))
+    else:
+        attempts.append(("cpu", "int8"))
+
+    last_error: Exception | None = None
+    for dev, compute_type in attempts:
+        try:
+            model = WhisperModel(model_size, device=dev, compute_type=compute_type)
+            return model, dev
+        except Exception as exc:  # CUDA DLL missing, OOM, model download failure, etc.
+            last_error = exc
+            continue
+    raise SubtitleGenerationError(
+        f"加载 Whisper 模型失败（{model_size} / {requested}）：{last_error}"
+    )
+
+
+def transcribe_video(
+    video_path: str | Path,
+    language: str = "auto",
+    model_size: str = DEFAULT_WHISPER_MODEL,
+    device: str = DEFAULT_WHISPER_DEVICE,
+    progress_callback: ProgressCallback | None = None,
+    status_callback: StatusCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    model: Any | None = None,
+) -> GenerationResult:
+    """Transcribe a video's audio into timed cues using faster-whisper.
+
+    ``language`` may be ``"auto"``, ``"ja"`` or ``"en"``.  With ``"auto"`` the detected
+    language is checked and unsupported languages raise a clear error (the player teaches
+    English and Japanese).  Pass ``model`` to inject a preloaded/fake model in tests.
+    """
+    vp = Path(video_path)
+    if not vp.is_file():
+        raise SubtitleGenerationError(f"找不到视频文件：{vp}")
+
+    global _CUDA_RUNTIME_FAILED
+    lang = normalize_generation_language(language)
+    resolved_device = str(device or DEFAULT_WHISPER_DEVICE)
+    injected_model = model is not None
+
+    if model is None:
+        if status_callback:
+            status_callback(
+                f"正在加载 Whisper 模型「{model_size}」（首次使用会自动下载模型文件，请稍候）..."
+            )
+        model, resolved_device = load_whisper_model(model_size, device)
+        if status_callback:
+            status_callback(f"正在识别语音（{language_label(lang)}，设备：{resolved_device}）...")
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise SubtitleGenerationCancelled("已取消字幕生成")
+
+    kwargs: dict[str, Any] = {
+        "vad_filter": True,
+        "beam_size": 5,
+        "condition_on_previous_text": False,
+    }
+    if lang != "auto":
+        kwargs["language"] = lang
+
+    def _collect_segments(active_model: Any) -> tuple[Any, list[Any]]:
+        segments, active_info = active_model.transcribe(str(vp), **kwargs)
+        collected: list[Any] = []
+        try:
+            active_duration = float(getattr(active_info, "duration", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            active_duration = 0.0
+        for seg in segments:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SubtitleGenerationCancelled("已取消字幕生成")
+            collected.append(seg)
+            if progress_callback:
+                try:
+                    seg_end = float(getattr(seg, "end", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    seg_end = 0.0
+                fraction = min(0.98, max(0.0, seg_end / active_duration)) if active_duration > 0 else 0.0
+                progress_callback(
+                    fraction,
+                    _clean_segment_text(getattr(seg, "text", "")),
+                    int(active_duration * 1000),
+                )
+        return active_info, collected
+
+    try:
+        info, raw_segments = _collect_segments(model)
+    except SubtitleGenerationCancelled:
+        raise
+    except Exception as exc:
+        # faster-whisper constructs a CUDA model fine even when cuBLAS/cuDNN are missing,
+        # then fails on the first transcribe call with "Library cublas64_12.dll is not
+        # found".  Retry once on CPU instead of surfacing this confusing CUDA error.
+        if injected_model or str(resolved_device).lower() != "cuda":
+            raise SubtitleGenerationError(f"调用语音识别失败：{exc}") from exc
+        _CUDA_RUNTIME_FAILED = True
+        if status_callback:
+            status_callback(
+                "GPU (CUDA) 运行库不可用（缺少 cublas/cudnn 等 DLL），已自动切换到 CPU 重新识别..."
+            )
+        try:
+            model, resolved_device = load_whisper_model(model_size, "cpu")
+            info, raw_segments = _collect_segments(model)
+        except SubtitleGenerationCancelled:
+            raise
+        except Exception as cpu_exc:
+            raise SubtitleGenerationError(f"调用语音识别失败（CPU）：{cpu_exc}") from cpu_exc
+
+    detected = str(getattr(info, "language", "") or "").strip().lower()
+    if lang == "auto":
+        if detected and detected not in SUPPORTED_LANGUAGES:
+            raise SubtitleGenerationError(
+                f"语音识别检测到语言「{language_label(detected)}」({detected})，"
+                "当前仅支持生成英语或日语字幕。可手动选择语言后重试。"
+            )
+        if not detected:
+            detected = "en"
+    else:
+        detected = lang
+
+    try:
+        duration = float(getattr(info, "duration", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise SubtitleGenerationCancelled("已取消字幕生成")
+
+    cues = segments_to_cues(raw_segments)
+    if not cues:
+        raise SubtitleGenerationError("未识别到可用的语音内容（视频可能没有对白或音轨）。")
+
+    if progress_callback:
+        progress_callback(1.0, "", int(duration * 1000))
+
+    return GenerationResult(
+        cues=cues,
+        language=detected,
+        duration_ms=int(round(duration * 1000)),
+        model=model_size,
+        device=resolved_device,
+    )
+
+
+def output_path_for_video(video_path: str | Path, language: str, output_dir: str | Path | None = None) -> Path:
+    """Return the generated sidecar path, e.g. ``Movie.whisper.ja.srt``."""
+    vp = Path(video_path)
+    base_dir = Path(output_dir) if output_dir else vp.parent
+    return base_dir / f"{vp.stem}.whisper.{language}.srt"
+
+
+def generate_subtitles_for_video(
+    video_path: str | Path,
+    language: str = "auto",
+    model_size: str = DEFAULT_WHISPER_MODEL,
+    device: str = DEFAULT_WHISPER_DEVICE,
+    output_dir: str | Path | None = None,
+    progress_callback: ProgressCallback | None = None,
+    status_callback: StatusCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    model: Any | None = None,
+) -> GenerationResult:
+    """Transcribe one video and save ``<video>.whisper.<lang>.srt`` next to it.
+
+    This is the high-level entry point used by the Subtitle Studio UI and by callers that
+    want a one-call "process video → subtitle file" function.
+    """
+    result = transcribe_video(
+        video_path=video_path,
+        language=language,
+        model_size=model_size,
+        device=device,
+        progress_callback=progress_callback,
+        status_callback=status_callback,
+        cancel_event=cancel_event,
+        model=model,
+    )
+    out_path = output_path_for_video(video_path, result.language, output_dir=output_dir)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_subtitle_file(result.cues, out_path, include_secondary=False)
+    result.output_path = out_path
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: ``python -m local_language_reactor.subtitles.generator video.mp4 -l ja``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="从视频/音频生成英语或日语 SRT 字幕（faster-whisper 本地识别）"
+    )
+    parser.add_argument("video", help="输入视频或音频文件路径")
+    parser.add_argument(
+        "-l", "--language", default="auto", choices=("auto", "en", "ja"),
+        help="识别语言：auto（自动检测，仅接受英语/日语）、en、ja（默认 auto）",
+    )
+    parser.add_argument(
+        "-m", "--model", default=DEFAULT_WHISPER_MODEL,
+        help=f"Whisper 模型：{', '.join(WHISPER_MODEL_CHOICES)}（默认 {DEFAULT_WHISPER_MODEL}）",
+    )
+    parser.add_argument(
+        "-d", "--device", default=DEFAULT_WHISPER_DEVICE, choices=("auto", "cuda", "cpu"),
+        help="计算设备（默认 auto：优先 GPU，失败回退 CPU）",
+    )
+    parser.add_argument("-o", "--output-dir", default="", help="输出目录（默认与视频同目录）")
+    args = parser.parse_args(argv)
+
+    def _progress(fraction: float, text: str, _duration_ms: int) -> None:
+        pct = int(round(max(0.0, min(1.0, fraction)) * 100))
+        line = f"\r[{pct:3d}%] {text[-60:]:<60}"
+        print(line, end="", flush=True)
+
+    def _status(message: str) -> None:
+        print(f"\n{message}", flush=True)
+
+    try:
+        result = generate_subtitles_for_video(
+            args.video,
+            language=args.language,
+            model_size=args.model,
+            device=args.device,
+            output_dir=args.output_dir or None,
+            progress_callback=_progress,
+            status_callback=_status,
+        )
+    except SubtitleGenerationError as exc:
+        print(f"\n字幕生成失败：{exc}", flush=True)
+        return 2
+    print(
+        f"\n完成：{len(result.cues)} 句语言={language_label(result.language)} "
+        f"模型={result.model} 设备={result.device}\n输出：{result.output_path}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - manual CLI entry
+    raise SystemExit(main())
+
+
+__all__ = [
+    "DEFAULT_WHISPER_DEVICE",
+    "DEFAULT_WHISPER_MODEL",
+    "GenerationResult",
+    "LANGUAGE_LABELS",
+    "SUPPORTED_LANGUAGES",
+    "SubtitleGenerationCancelled",
+    "SubtitleGenerationError",
+    "WHISPER_DEVICE_CHOICES",
+    "WHISPER_MODEL_CHOICES",
+    "generate_subtitles_for_video",
+    "is_faster_whisper_available",
+    "language_label",
+    "load_whisper_model",
+    "normalize_generation_language",
+    "output_path_for_video",
+    "segments_to_cues",
+    "transcribe_video",
+]

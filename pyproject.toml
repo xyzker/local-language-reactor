@@ -1,7 +1,7 @@
 [project]
 name = "local-language-reactor"
 version = "1.1.0"
-description = "Local Windows video player with Language Reactor-style interactive English subtitles, word/phrase lookup and pronunciation, A/S/D cue navigation, and subtitle search/download/calibration"
+description = "Local Windows video player with Language Reactor-style interactive English/Japanese subtitles, word/phrase lookup and pronunciation, A/S/D cue navigation, online subtitle search, and local Whisper subtitle generation"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
@@ -10,11 +10,24 @@ dependencies = [
     "httpx[socks]>=0.27.0",
     "pysubs2>=1.7.3",
     "charset-normalizer>=3.4.0",
+    # Japanese segmentation (MeCab + UniDic) for interactive Japanese subtitles.
+    "fugashi>=1.5.0",
+    "unidic-lite>=1.0.8",
+    # Local speech-to-text subtitle generation (English/Japanese, offline after model download).
+    "faster-whisper>=1.1.0",
+    # PyAV 19 removed the metadata_errors kwarg faster-whisper 1.2 still passes.
+    "av>=11,<19",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+]
+# Windows GPU acceleration libraries for CTranslate2/faster-whisper (no admin/CUDA Toolkit install needed).
+gpu = [
+    "nvidia-cublas-cu12>=12.0; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9.0; sys_platform == 'win32'",
+    "nvidia-cuda-runtime-cu12>=12.0; sys_platform == 'win32'",
 ]
 
 [project.scripts]

@@ -22,7 +22,7 @@ class SubtitleTrack:
     track_id: str
     title: str
     language: str = "en"
-    source: str = "external"  # "external" | "embedded" | "downloaded"
+    source: str = "external"  # "external" | "embedded" | "downloaded" | "generated"
     file_path: str = ""
     mpv_sid: int | None = None
     cues: list[SubtitleCue] = field(default_factory=list)

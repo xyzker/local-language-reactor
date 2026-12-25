@@ -49,6 +49,11 @@ ZH_TITLE_RE = re.compile(
     r"(?:^|[._\-\s\[(])(zh|zht|zhs|zho|chi|chs|cht|chs&eng|cht&eng|bilingual)(?:$|[._\-\s\])])",
     re.IGNORECASE,
 )
+JA_LANG_RE = re.compile(r"\b(ja|jpn|japanese)\b", re.IGNORECASE)
+JA_TITLE_RE = re.compile(
+    r"(?:^|[._\-\s\[(])(ja|jpn|japanese)(?:$|[._\-\s\])])",
+    re.IGNORECASE,
+)
 
 # Strong evidence that a release/title names a Chinese-English dual-language subtitle.
 BILINGUAL_TAG_RE = re.compile(
@@ -111,6 +116,8 @@ def _assrt_web_language_label(title: str) -> str:
         low,
     ):
         return "中英双语"
+    if re.search(r"\bjpn\b|japanese|日文|日语|日字|日本語", low):
+        return "日语"
     has_en = bool(re.search(r"\beng\b|english|英文|英字", low))
     has_zh = bool(re.search(r"\bchs\b|\bcht\b|\bchi\b|chinese|中文|简体|繁体|中字", low))
     if has_en and has_zh:
@@ -388,6 +395,7 @@ class SubtitleSearcher:
             return [it for it in items if bilingual_metadata_score(it.title, it.language, it.release) >= 2]
 
         want_en = language == "en"
+        want_ja = language == "ja"
         filtered: list[SubtitleSearchResult] = []
         for item in items:
             lang_low = item.language.lower()
@@ -397,6 +405,13 @@ class SubtitleSearcher:
                     EN_LANG_RE.search(lang_low)
                     or EN_TITLE_RE.search(title_low)
                     or any(k in lang_low or k in title_low for k in ("英", "双语"))
+                ):
+                    filtered.append(item)
+            elif want_ja:
+                if (
+                    JA_LANG_RE.search(lang_low)
+                    or JA_TITLE_RE.search(title_low)
+                    or any(k in lang_low or k in title_low for k in ("日", "日本語"))
                 ):
                     filtered.append(item)
             else:
@@ -659,6 +674,8 @@ class SubtitleSearcher:
         url = f"https://rest.opensubtitles.org/search/moviebytesize-{fsize}/moviehash-{mhash}"
         if language == "en":
             url += "/sublanguageid-eng"
+        elif language == "ja":
+            url += "/sublanguageid-jpn"
         elif language == "zh":
             url += "/sublanguageid-chi"
         elif language == "bilingual":
@@ -678,6 +695,8 @@ class SubtitleSearcher:
         urls: list[str]
         if language == "en":
             urls = [f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-eng"]
+        elif language == "ja":
+            urls = [f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-jpn"]
         elif language == "zh":
             urls = [
                 f"https://rest.opensubtitles.org/search/query-{q_seg}/sublanguageid-chi",
@@ -730,7 +749,7 @@ class SubtitleSearcher:
             matched_hash = 1 if it.get("MatchedBy") == "moviehash" else 0
             iso = str(it.get("ISO639", "")).lower()
             if language == "all":
-                lang_prio = 2 if iso == "en" else (1 if iso in ("zh", "zt", "ze") else 0)
+                lang_prio = 2 if iso == "en" else (1 if iso in ("zh", "zt", "ze", "ja") else 0)
             else:
                 lang_prio = 1
             try:
@@ -833,6 +852,8 @@ class SubtitleSearcher:
             lang_low = lang_name.lower()
             if language == "en" and "english" not in lang_low:
                 continue
+            if language == "ja" and "japanese" not in lang_low:
+                continue
             if language in ("zh", "bilingual") and "chinese" not in lang_low:
                 continue
 
@@ -841,7 +862,7 @@ class SubtitleSearcher:
             title = html.unescape(re.sub(r"\s+", " ", raw_title)).strip()
             rating_m = re.search(r'<span class="label[^"]*">(-?\d+)</span>', row)
             rating_val = int(rating_m.group(1)) if rating_m else 0
-            lang_prio = 2 if "english" in lang_low else (1 if "chinese" in lang_low else 0)
+            lang_prio = 2 if ("english" in lang_low or "japanese" in lang_low) else (1 if "chinese" in lang_low else 0)
             item = SubtitleSearchResult(
                 provider="YTS-Subs",
                 title=title or base_title,
@@ -946,6 +967,8 @@ class SubtitleSearcher:
         params: dict[str, str | int] = {"query": query}
         if language == "en":
             params["languages"] = "en"
+        elif language == "ja":
+            params["languages"] = "ja"
         elif language == "zh":
             params["languages"] = "zh-cn,zh-tw"
         elif language == "bilingual":
@@ -987,6 +1010,8 @@ class SubtitleSearcher:
         params: dict[str, str] = {"api_key": self.subdl_api_key, "film_name": query}
         if language == "en":
             params["languages"] = "EN"
+        elif language == "ja":
+            params["languages"] = "JA"
         elif language in ("zh", "bilingual"):
             # SubDL has no bilingual tag; Chinese releases are content-verified later.
             params["languages"] = "ZH"

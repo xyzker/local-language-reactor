@@ -60,6 +60,16 @@ FONT_PRESETS: tuple[dict[str, str], ...] = (
         "label": "Consolas (等宽字体)",
         "family": "Consolas",
     },
+    {
+        "id": "yugothic",
+        "label": "Yu Gothic UI (日文・游ゴシック)",
+        "family": "Yu Gothic UI",
+    },
+    {
+        "id": "meiryo",
+        "label": "Meiryo (日文・メイリオ)",
+        "family": "Meiryo",
+    },
 )
 
 
@@ -85,6 +95,11 @@ class AppSettings:
     show_line_translation: bool = False
     # 整句中文翻译源："auto" = 微软 → 谷歌 → MyMemory 逐级降级
     translation_provider: str = "auto"
+    # 学习语言（原文字幕）："auto" 自动检测 | "en" 英语 | "ja" 日语
+    learning_language: str = "auto"
+    # 本地 Whisper 字幕生成默认值（faster-whisper）
+    whisper_model: str = "small"
+    whisper_device: str = "auto"  # "auto" | "cuda" | "cpu"
     show_sidebar: bool = True
     auto_scroll_sidebar: bool = True
     font_family: str = "default"
@@ -113,6 +128,12 @@ class AppSettings:
             val = raw[f_name]
             if f_name == "subtitle_position":
                 kwargs[f_name] = normalize_subtitle_position(val)
+            elif f_name == "learning_language":
+                lang = str(val or "auto").strip().lower()
+                kwargs[f_name] = lang if lang in ("auto", "en", "ja") else "auto"
+            elif f_name == "whisper_device":
+                dev = str(val or "auto").strip().lower()
+                kwargs[f_name] = dev if dev in ("auto", "cuda", "cpu") else "auto"
             elif f_name == "recent_files":
                 kwargs[f_name] = [str(p) for p in val if isinstance(p, str)][:12] if isinstance(val, list) else []
             else:

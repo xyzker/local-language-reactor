@@ -83,10 +83,15 @@ class SettingsVocabDialog(QDialog):
         f1 = QFormLayout(g1)
         f1.setSpacing(8)
 
-        self._chk_enabled = QCheckBox("开启互动英文字幕浮层")
+        self._chk_enabled = QCheckBox("开启互动字幕浮层（英语 / 日语）")
         self._combo_trigger = QComboBox()
         self._combo_trigger.addItem("悬停 + 点击", "hover")
         self._combo_trigger.addItem("仅点击查词", "click")
+
+        self._combo_learning_lang = QComboBox()
+        self._combo_learning_lang.addItem("自动检测（英语 / 日语）", "auto")
+        self._combo_learning_lang.addItem("英语 (English)", "en")
+        self._combo_learning_lang.addItem("日语 (日本語)", "ja")
 
         self._chk_auto_pron = QCheckBox("悬停单词时自动发音")
         self._chk_auto_pause = QCheckBox("查词自动暂停（悬停离开恢复，点击固定卡片）")
@@ -105,10 +110,11 @@ class SettingsVocabDialog(QDialog):
         self._spin_rate.setSuffix(" x")
 
         f1.addRow("总开关：", self._chk_enabled)
+        f1.addRow("学习语言：", self._combo_learning_lang)
         f1.addRow("查词触发：", self._combo_trigger)
         f1.addRow("自动发音：", self._chk_auto_pron)
         f1.addRow("自动暂停：", self._chk_auto_pause)
-        f1.addRow("发音口音：", self._combo_accent)
+        f1.addRow("英语发音口音：", self._combo_accent)
         f1.addRow("发音引擎：", self._combo_engine)
         f1.addRow("朗读语速：", self._spin_rate)
         lay.addWidget(g1)
@@ -184,7 +190,7 @@ class SettingsVocabDialog(QDialog):
             self._chk_shortcuts,
         ):
             w.toggled.connect(self._emit_settings)
-        for c in (self._combo_trigger, self._combo_accent, self._combo_engine, self._combo_font, self._combo_tx):
+        for c in (self._combo_trigger, self._combo_accent, self._combo_engine, self._combo_font, self._combo_tx, self._combo_learning_lang):
             c.currentIndexChanged.connect(self._emit_settings)
         self._spin_rate.valueChanged.connect(self._emit_settings)
         self._spin_font_size.valueChanged.connect(self._emit_settings)
@@ -197,6 +203,7 @@ class SettingsVocabDialog(QDialog):
     def _load_settings_into_ui(self) -> None:
         s = self._settings
         self._chk_enabled.setChecked(s.enabled)
+        self._set_combo_data(self._combo_learning_lang, s.learning_language)
         self._set_combo_data(self._combo_trigger, s.trigger_mode)
         self._chk_auto_pron.setChecked(s.auto_pronounce_on_hover)
         self._chk_auto_pause.setChecked(s.auto_pause_on_hover)
@@ -267,6 +274,7 @@ class SettingsVocabDialog(QDialog):
             return
         s = self._settings
         s.enabled = self._chk_enabled.isChecked()
+        s.learning_language = str(self._combo_learning_lang.currentData() or "auto")
         s.trigger_mode = str(self._combo_trigger.currentData() or "hover")
         s.auto_pronounce_on_hover = self._chk_auto_pron.isChecked()
         s.auto_pause_on_hover = self._chk_auto_pause.isChecked()
@@ -400,9 +408,9 @@ class SettingsVocabDialog(QDialog):
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
 
         rows = [
-            ("A", "上一句字幕（精确跳转到上一条英文字幕开头）"),
-            ("S", "重播当前句（从头播放当前英文字幕）"),
-            ("D", "下一句字幕（精确跳转到下一条英文字幕开头）"),
+            ("A", "上一句字幕（精确跳转到上一条原文字幕开头）"),
+            ("S", "重播当前句（从头播放当前原文字幕）"),
+            ("D", "下一句字幕（精确跳转到下一条原文字幕开头）"),
             ("Space", "播放 / 暂停视频"),
             ("← / →", "快退 5 秒 / 快进 5 秒"),
             ("↑ / ↓", "音量增加 / 减小"),

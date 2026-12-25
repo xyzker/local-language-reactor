@@ -52,7 +52,9 @@ from local_language_reactor.config import (
     get_font_family,
     normalize_video_key,
 )
+from local_language_reactor.dictionary.japanese import detect_text_language
 from local_language_reactor.dictionary.service import DictionaryService, WordEntry
+from local_language_reactor.dictionary.tokenizer import count_phrase_words
 from local_language_reactor.player.controller import find_cue_index_at, find_navigation_target
 from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone_cues, shift_cues
@@ -61,6 +63,7 @@ from local_language_reactor.subtitles.models import SubtitleCue, SubtitleTrack
 from local_language_reactor.subtitles.parser import (
     SUBTITLE_EXTENSIONS,
     bilingual_cue_ratio,
+    detect_language_from_cues,
     discover_local_subtitles,
     load_subtitle_file,
 )
@@ -467,6 +470,7 @@ class MainWindow(QMainWindow):
         self._start_times: list[int] = []
         self._active_cue_idx = -1
         self._mpv_sub_fallback = ""
+        self._subtitle_lang = "en"
         self._line_translations: dict[str, str] = {}
         self._pending_line_tx: set[str] = set()
         self._line_tx_attempt: dict[str, float] = {}
@@ -812,6 +816,12 @@ class MainWindow(QMainWindow):
         act_sub_cal.triggered.connect(lambda: self.open_subtitle_studio(2))
         sub_menu.addAction(act_sub_cal)
 
+        act_sub_generate = QAction("🎙 生成字幕（Whisper：英语 / 日语）...", self)
+        act_sub_generate.setShortcut("Ctrl+G")
+        act_sub_generate.setToolTip("从视频音轨本地识别并生成英语或日语字幕（无需上传视频）")
+        act_sub_generate.triggered.connect(lambda: self.open_subtitle_studio(3))
+        sub_menu.addAction(act_sub_generate)
+
         play_menu = mb.addMenu("播放(&P)")
         act_fix_audio = QAction("重新连接音频输出", self)
         act_fix_audio.setShortcut("Ctrl+Alt+A")
@@ -1139,18 +1149,48 @@ class MainWindow(QMainWindow):
         if self._sub_dialog and self._sub_dialog.isVisible():
             self._sub_dialog.refresh_state()
 
+    def _track_lang_matches(self, track: SubtitleTrack, wanted: str) -> bool:
+        """True when a track's language tag or subtitle text matches 'en'/'ja'."""
+        lang = str(track.language or "").strip().lower()
+        if wanted == "ja":
+            if lang in ("ja", "jpn", "jp", "japanese"):
+                return True
+            if lang in ("und", "unknown", "", "bilingual"):
+                return detect_language_from_cues(track.cues) == "ja"
+            return False
+        if lang in ("en", "eng", "english", "bilingual"):
+            return True
+        if lang in ("und", "unknown", ""):
+            return detect_language_from_cues(track.cues) != "ja"
+        return False
+
+    def _resolve_subtitle_language(self, cues: list[SubtitleCue] | None = None) -> str:
+        pref = str(getattr(self.settings, "learning_language", "auto") or "auto").lower()
+        if pref in ("en", "ja"):
+            return pref
+        use_cues = self._cues if cues is None else cues
+        return detect_language_from_cues(use_cues)
+
     def _select_best_track(self) -> None:
         if not self._tracks:
             self._current_track_idx = -1
-            self._apply_cue_list([], status_text="未找到字幕（可点击「搜/下字幕」或拖入 .srt）")
+            self._apply_cue_list([], status_text="未找到字幕（可点击「搜/下字幕」或菜单「字幕 → 生成字幕」）")
             self._sidebar.set_tracks([], -1)
             return
 
+        pref = str(getattr(self.settings, "learning_language", "auto") or "auto").lower()
         best_idx = 0
-        for i, tr in enumerate(self._tracks):
-            if tr.language in ("en", "eng", "bilingual"):
-                best_idx = i
-                break
+        if pref in ("en", "ja"):
+            for i, tr in enumerate(self._tracks):
+                if self._track_lang_matches(tr, pref):
+                    best_idx = i
+                    break
+        else:
+            for i, tr in enumerate(self._tracks):
+                lang = str(tr.language or "").strip().lower()
+                if lang in ("en", "eng", "ja", "jpn", "jp", "bilingual"):
+                    best_idx = i
+                    break
         self._activate_track_index(best_idx)
 
     def _activate_track_index(self, idx: int) -> None:
@@ -1164,7 +1204,13 @@ class MainWindow(QMainWindow):
         self._sidebar.set_tracks(self._tracks, idx)
         self._save_current_video_state(force=True)
 
-    def load_external_subtitle(self, path: str | Path, source: str = "external", quiet: bool = False) -> bool:
+    def load_external_subtitle(
+        self,
+        path: str | Path,
+        source: str = "external",
+        quiet: bool = False,
+        language: str = "",
+    ) -> bool:
         p = Path(path)
         try:
             cues = load_subtitle_file(p)
@@ -1177,11 +1223,22 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "提示", f"字幕文件 {p.name} 中未解析到有效台词。")
             return False
 
-        prefix = "在线 · " if source == "downloaded" else "本地 · "
+        # Resolve the subtitle language from an explicit hint, the filename, or the cue text.
+        resolved_lang = str(language or "").strip().lower()
+        if resolved_lang not in ("en", "ja"):
+            from local_language_reactor.subtitles.parser import _guess_language_from_name
+
+            guessed = _guess_language_from_name(p.name)
+            if guessed in ("en", "ja"):
+                resolved_lang = guessed
+            else:
+                resolved_lang = detect_language_from_cues(cues)
+
+        prefix = {"downloaded": "在线 · ", "generated": "Whisper · "}.get(source, "本地 · ")
         track = SubtitleTrack(
             track_id=f"file:{p.resolve()}",
             title=f"{prefix}{p.name}",
-            language="en",
+            language=resolved_lang,
             source=source,
             file_path=str(p.resolve()),
             cues=cues,
@@ -1200,6 +1257,7 @@ class MainWindow(QMainWindow):
         self._cues = cues
         self._start_times = [c.start_ms for c in cues]
         self._active_cue_idx = -1
+        self._subtitle_lang = self._resolve_subtitle_language(cues)
         if status_text is None:
             status_text = f"已加载 {len(cues)} 句"
         self._sidebar.set_cues(cues, status_text)
@@ -1635,14 +1693,16 @@ class MainWindow(QMainWindow):
                             nxt = self._cues[idx + k]
                             if not nxt.secondary_text:
                                 wanted.append(nxt.text)
-                    self._request_line_translations(wanted)
+                    self._request_line_translations(wanted, lang=self._subtitle_lang)
                 self._overlay.set_subtitle(cue.text, cn)
             else:
                 self._overlay.set_subtitle("", "")
         elif self._mpv_sub_fallback:
             cn = self._line_translations.get(self._mpv_sub_fallback, "")
             if self.settings.show_line_translation and not cn:
-                self._request_line_translations([self._mpv_sub_fallback])
+                self._request_line_translations(
+                    [self._mpv_sub_fallback], lang=detect_text_language(self._mpv_sub_fallback)
+                )
             self._overlay.set_subtitle(self._mpv_sub_fallback, cn)
         else:
             self._overlay.set_subtitle("", "")
@@ -1650,9 +1710,10 @@ class MainWindow(QMainWindow):
     def _request_line_translation(self, en_text: str) -> None:
         self._request_line_translations([en_text])
 
-    def _request_line_translations(self, texts: list[str]) -> None:
+    def _request_line_translations(self, texts: list[str], lang: str = "en") -> None:
         if not texts:
             return
+        lang_id = "ja" if str(lang or "").lower() == "ja" else "en"
         now = time.monotonic()
         todo: list[str] = []
         for raw in texts:
@@ -1675,7 +1736,11 @@ class MainWindow(QMainWindow):
 
         def _worker() -> None:
             # 同一个线程里批量取译文：微软端点一次 POST 就能返回整组句子。
-            self._line_tx_batch_done.emit(todo, self.dict_service.translate_lines(todo))
+            if lang_id == "ja":
+                translations = self.dict_service.translate_lines(todo, lang="ja")
+            else:
+                translations = self.dict_service.translate_lines(todo)
+            self._line_tx_batch_done.emit(todo, translations)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1817,7 +1882,7 @@ class MainWindow(QMainWindow):
             self._pronounce_text(display_phrase, "")
 
         accent = self.settings.accent
-        word_count = max(1, len(display_phrase.split()))
+        word_count = max(1, count_phrase_words(display_phrase))
 
         def _worker() -> None:
             entry = self.dict_service.lookup_phrase(display_phrase, accent=accent)
@@ -1991,6 +2056,7 @@ class MainWindow(QMainWindow):
             auto_pronounce=self.settings.auto_pronounce_on_hover,
             auto_scroll=self.settings.auto_scroll_sidebar,
             saved_words=self.saved_words,
+            language=self.settings.learning_language,
         )
 
     # -------------------- Settings & Dialogs --------------------
@@ -2037,6 +2103,7 @@ class MainWindow(QMainWindow):
         self.dict_service.set_translation_provider(s.translation_provider)
         font_family = get_font_family(s.font_family)
         sidebar_visible = self._effective_sidebar_visible()
+        self._subtitle_lang = self._resolve_subtitle_language()
 
         self._brightness_popup.set_value(s.brightness)
         self._update_brightness_tooltip()
@@ -2062,6 +2129,7 @@ class MainWindow(QMainWindow):
             auto_pronounce=s.auto_pronounce_on_hover,
             auto_scroll=s.auto_scroll_sidebar,
             saved_words=self.saved_words,
+            language=s.learning_language,
         )
 
         self._overlay.set_saved_words(self.saved_words)
@@ -2072,6 +2140,7 @@ class MainWindow(QMainWindow):
             auto_pause=s.auto_pause_on_hover,
             show_sidebar=sidebar_visible,
             custom_pos=s.subtitle_position,
+            language=s.learning_language,
         )
         self._sync_subtitle()
 
@@ -2093,6 +2162,8 @@ class MainWindow(QMainWindow):
             self._sub_dialog.rescan_tracks_requested.connect(self._rescan_all_tracks)
             self._sub_dialog.calibrated_cues_applied.connect(self._on_calibrated_cues_applied)
             self._sub_dialog.seek_video_ms_requested.connect(self._seek_from_studio)
+            self._sub_dialog.generated_subtitle_ready.connect(self._on_generated_subtitle_ready)
+            self._sub_dialog.generation_settings_changed.connect(self._on_generation_settings_changed)
         else:
             self._sub_dialog._tabs.setCurrentIndex(tab_idx)
             self._sub_dialog.refresh_state()
@@ -2101,14 +2172,39 @@ class MainWindow(QMainWindow):
         self._sub_dialog.raise_()
         self._sub_dialog.activateWindow()
 
+    def _on_generated_subtitle_ready(self, path: str, language: str = "") -> None:
+        """Load a freshly generated Whisper subtitle track and select it."""
+        if not path or not Path(path).is_file():
+            return
+        self.load_external_subtitle(path, source="generated", language=language)
+        self._maybe_enable_bilingual_cn()
+
+    def _on_generation_settings_changed(self, updated) -> None:
+        model = getattr(updated, "whisper_model", "") or ""
+        device = getattr(updated, "whisper_device", "") or ""
+        if model:
+            self.settings.whisper_model = model
+        if device:
+            self.settings.whisper_device = device
+        self.store.save_settings(self.settings)
+
     def _on_subtitle_files_downloaded(self, paths: list[Path]) -> None:
         if not paths:
             return
-        # Prefer English / bilingual SRT/ASS first when multiple files came from ZIP
+        # Prefer the learning language's SRT/ASS first when multiple files came from a ZIP.
+        pref = str(getattr(self.settings, "learning_language", "auto") or "auto").lower()
+        preferred_tags = (
+            ("ja", "jpn", "japanese", "日语", "日字", "日本語")
+            if pref == "ja"
+            else ("en", "eng", "english", "英", "双语", "bilingual")
+        )
         best = paths[0]
         for p in paths:
             low = p.name.lower()
-            if any(tag in low for tag in ("en", "eng", "双语", "bilingual")):
+            if any(f".{tag}." in low or f".{tag}" in low or f"_{tag}" in low for tag in preferred_tags):
+                best = p
+                break
+            if any(tag in low for tag in preferred_tags):
                 best = p
                 break
         for p in paths:
@@ -2120,7 +2216,7 @@ class MainWindow(QMainWindow):
                             SubtitleTrack(
                                 track_id=f"file:{p.resolve()}",
                                 title=f"在线 · {p.name}",
-                                language="unknown",
+                                language=detect_language_from_cues(cues),
                                 source="downloaded",
                                 file_path=str(p.resolve()),
                                 cues=cues,
@@ -2132,7 +2228,7 @@ class MainWindow(QMainWindow):
             self._maybe_enable_bilingual_cn()
 
     def _maybe_enable_bilingual_cn(self) -> None:
-        """Auto-show the Chinese line when a downloaded subtitle is genuinely ZH-EN dual-language."""
+        """Auto-show the Chinese line when a downloaded subtitle is genuinely bilingual."""
         if not self._cues or self.settings.show_line_translation:
             return
         if bilingual_cue_ratio(self._cues) < 0.45:
@@ -2141,7 +2237,8 @@ class MainWindow(QMainWindow):
         self._apply_settings()
         if self._settings_dialog is not None:
             self._settings_dialog.sync_settings(self.settings)
-        self._sidebar.set_cues(self._cues, f"已加载 {len(self._cues)} 句 · 中英双语（已自动开启中文）")
+        lang_label = "中日双语" if self._subtitle_lang == "ja" else "中英双语"
+        self._sidebar.set_cues(self._cues, f"已加载 {len(self._cues)} 句 · {lang_label}（已自动开启中文）")
         self._sync_subtitle()
 
     def _rescan_all_tracks(self) -> None:
