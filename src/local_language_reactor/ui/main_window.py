@@ -70,7 +70,11 @@ from local_language_reactor.config import (
 from local_language_reactor.dictionary.japanese import detect_text_language
 from local_language_reactor.dictionary.service import DictionaryService, WordEntry
 from local_language_reactor.dictionary.tokenizer import count_phrase_words
-from local_language_reactor.player.controller import find_cue_index_at, find_navigation_target
+from local_language_reactor.player.controller import (
+    find_cue_index_at,
+    find_navigation_target,
+    find_next_media_file,
+)
 from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone_cues, shift_cues
 from local_language_reactor.subtitles.extract import extract_mkv_text_subtitles
@@ -970,20 +974,24 @@ class MainWindow(QMainWindow):
         self._btn_row_widget.setMouseTracking(True)
         btn_row = QHBoxLayout(self._btn_row_widget)
         btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(3)
+        btn_row.setSpacing(2)
         # Slightly denser buttons keep the growing toolbar within the default 1320px window.
-        self._btn_row_widget.setStyleSheet("QPushButton { padding: 5px 6px; }")
+        self._btn_row_widget.setStyleSheet("QPushButton { padding: 5px 5px; }")
 
         self._btn_play = QPushButton("▶ 播放")
         self._btn_play.setObjectName("primaryBtn")
         self._btn_prev_cue = QPushButton("⏮ 上一句 (A)")
         self._btn_rep_cue = QPushButton("↺ 重播 (S)")
         self._btn_next_cue = QPushButton("下一句 (D) ⏭")
+        self._btn_next_video = QPushButton("⏭ 下一视频")
+        self._btn_next_video.setToolTip("播放文件夹中的下一个视频（最后一个播完后回到第一个，播放结束会自动继续）")
+        self._btn_next_video.setEnabled(False)
 
         btn_row.addWidget(self._btn_play)
         btn_row.addWidget(self._btn_prev_cue)
         btn_row.addWidget(self._btn_rep_cue)
         btn_row.addWidget(self._btn_next_cue)
+        btn_row.addWidget(self._btn_next_video)
 
         btn_row.addSpacing(8)
         self._speed_combo = QComboBox()
@@ -1348,6 +1356,9 @@ class MainWindow(QMainWindow):
         self._video_widget.duration_changed.connect(self._on_video_duration)
         self._video_widget.pause_changed.connect(self._on_video_pause_changed)
         self._video_widget.file_loaded.connect(self._on_video_file_loaded)
+        playback_ended = getattr(self._video_widget, "playback_ended", None)
+        if playback_ended is not None:
+            playback_ended.connect(self._on_video_playback_ended)
         self._video_widget.tracks_changed.connect(self._on_tracks_changed)
         self._video_widget.mpv_sub_text_changed.connect(self._on_mpv_sub_fallback)
         self._stage.clicked.connect(self._on_stage_clicked)
@@ -1361,6 +1372,7 @@ class MainWindow(QMainWindow):
         self._btn_prev_cue.clicked.connect(lambda: self.jump_cue("a"))
         self._btn_rep_cue.clicked.connect(lambda: self.jump_cue("s"))
         self._btn_next_cue.clicked.connect(lambda: self.jump_cue("d"))
+        self._btn_next_video.clicked.connect(self.play_next_video)
         self._speed_combo.currentIndexChanged.connect(self._on_speed_changed)
         self._vol_slider.valueChanged.connect(self._on_volume_changed)
         self._brightness_slider.valueChanged.connect(self._on_brightness_changed)
@@ -1444,6 +1456,23 @@ class MainWindow(QMainWindow):
             # Restore combo selection if user cancelled "<打开本地字幕文件...>"
             self._sidebar.set_tracks(self._tracks, self._current_track_idx)
 
+    def play_next_video(self) -> None:
+        """Play the next media file in the current folder, wrapping last back to first."""
+        if self._is_closing or not self._video_path:
+            return
+        next_path = find_next_media_file(self._video_path)
+        if next_path is None:
+            return
+        self.open_video_file(next_path)
+
+    def _on_video_playback_ended(self, ended_path: str) -> None:
+        if self._is_closing or not self._video_path or not ended_path:
+            return
+        # Ignore stale EOF signals from a file we have already switched away from.
+        if normalize_video_key(ended_path) != normalize_video_key(self._video_path):
+            return
+        self.play_next_video()
+
     def open_video_file(self, path: str | Path) -> None:
         vp = Path(path)
         if not vp.is_file():
@@ -1461,6 +1490,7 @@ class MainWindow(QMainWindow):
         resume_pos_ms = self._compute_resume_position_ms(saved_state)
 
         self._video_path = resolved
+        self._btn_next_video.setEnabled(True)
         self.settings.last_open_dir = str(vp.parent)
         recent = [resolved] + [p for p in self.settings.recent_files if p != resolved]
         self.settings.recent_files = recent[:12]

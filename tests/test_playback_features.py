@@ -1195,3 +1195,83 @@ def test_blank_stage_left_click_toggles_play_pause_and_guards_interactions(tmp_p
         assert paused[0] is True
     finally:
         win.close()
+
+
+def test_folder_next_video_button_wraps_and_auto_advances(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    _ensure_qt_app()
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    ep1 = folder / "ep1.mp4"
+    ep2 = folder / "ep2.mp4"
+    ep10 = folder / "ep10.mp4"
+    for media in (ep1, ep2, ep10):
+        media.write_bytes(b"")
+    # Non-media files, subfolders, and audio files must not enter the video playlist.
+    (folder / "ep1.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+    (folder / "song.mp3").write_bytes(b"")
+    (folder / "extras").mkdir()
+    (folder / "extras" / "ep3.mp4").write_bytes(b"")
+
+    win = MainWindow()
+    try:
+        loaded: list[str] = []
+        monkeypatch.setattr(
+            win._video_widget,
+            "load_video",
+            lambda path, start_ms=0, audio_only=False: loaded.append(str(path)),
+        )
+        monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
+        assert win._btn_next_video.isEnabled() is False
+
+        win.open_video_file(ep1)
+        assert win._btn_next_video.isEnabled() is True
+        assert win._btn_next_video.parentWidget() is win._btn_row_widget
+
+        win._btn_next_video.click()
+        assert Path(win._video_path) == ep2.resolve()
+        win._btn_next_video.click()
+        assert Path(win._video_path) == ep10.resolve()  # natural order: ep2 before ep10
+        win._btn_next_video.click()
+        assert Path(win._video_path) == ep1.resolve()  # wraps last -> first
+
+        # Natural EOF automatically advances to the next video and wraps at the end.
+        win._on_video_playback_ended(str(ep1.resolve()))
+        assert Path(win._video_path) == ep2.resolve()
+        win.open_video_file(ep10)
+        win._on_video_playback_ended(str(ep10.resolve()))
+        assert Path(win._video_path) == ep1.resolve()
+
+        # Stale EOF from a file already left must not skip another video.
+        win._on_video_playback_ended(str(ep10.resolve()))
+        assert Path(win._video_path) == ep1.resolve()
+        assert loaded[-1] == str(ep1.resolve())
+    finally:
+        win.close()
+
+
+def test_folder_next_video_keeps_audio_playlist_separate(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    _ensure_qt_app()
+
+    folder = tmp_path / "music"
+    folder.mkdir()
+    song1 = folder / "01 - First.mp3"
+    song2 = folder / "02 - Second.mp3"
+    video = folder / "movie.mp4"
+    for media in (song1, song2, video):
+        media.write_bytes(b"")
+
+    win = MainWindow()
+    try:
+        monkeypatch.setattr(win._video_widget, "load_video", lambda *_a, **_kw: None)
+        monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
+
+        win.open_video_file(song1)
+        win._btn_next_video.click()
+        assert Path(win._video_path) == song2.resolve()
+        win._on_video_playback_ended(str(song2.resolve()))
+        assert Path(win._video_path) == song1.resolve()
+    finally:
+        win.close()

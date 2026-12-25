@@ -254,3 +254,25 @@ def test_manual_restart_forces_reinit(monkeypatch) -> None:
         assert fake.aid_writes == []
     finally:
         harness.close()
+
+
+def test_eof_reached_emits_playback_ended_once(monkeypatch) -> None:
+    harness = _WidgetHarness(monkeypatch)
+    try:
+        ended: list[str] = []
+        harness.widget.playback_ended.connect(ended.append, Qt.ConnectionType.DirectConnection)
+
+        harness.fake.emit_property("eof-reached", False)
+        assert ended == []
+        harness.fake.emit_property("eof-reached", True)
+        assert ended == ["C:/video/demo.mkv"]
+        # Repeated notifications for the same EOF do not advance the folder twice.
+        harness.fake.emit_property("eof-reached", True)
+        assert ended == ["C:/video/demo.mkv"]
+
+        harness.widget._current_path = "C:/video/next.mkv"
+        harness.fake.emit_property("eof-reached", False)
+        harness.fake.emit_property("eof-reached", True)
+        assert ended == ["C:/video/demo.mkv", "C:/video/next.mkv"]
+    finally:
+        harness.close()

@@ -1,10 +1,64 @@
-"""Playback cue lookup, A/S/D sentence navigation, and hover auto-pause state helpers."""
+"""Playback cue lookup, A/S/D sentence navigation, and same-folder playlist helpers."""
 
 from __future__ import annotations
 
+import os
+import re
 from bisect import bisect_right
+from pathlib import Path
 
+from local_language_reactor.config import is_audio_path, is_media_path
 from local_language_reactor.subtitles.models import SubtitleCue
+
+
+def _natural_sort_key(path: Path) -> tuple[tuple[int, int | str], ...]:
+    """Sort ``episode2`` before ``episode10`` while remaining case-insensitive."""
+    parts = re.split(r"(\d+)", path.name.casefold())
+    return tuple((1, int(part)) if part.isdigit() else (0, part) for part in parts)
+
+
+def list_folder_playlist(path: str | Path) -> list[Path]:
+    """Return playable siblings of ``path`` in its folder, same media kind, natural-sorted."""
+    current = Path(path)
+    try:
+        current = current.resolve()
+        entries = list(current.parent.iterdir())
+    except OSError:
+        return []
+
+    current_is_audio = is_audio_path(current)
+    playlist: list[Path] = []
+    for entry in entries:
+        try:
+            if not entry.is_file() or not is_media_path(entry):
+                continue
+            resolved = entry.resolve()
+        except OSError:
+            continue
+        # Keep video folders from jumping into unrelated music files (and vice versa).
+        if is_audio_path(resolved) != current_is_audio:
+            continue
+        playlist.append(resolved)
+    playlist.sort(key=_natural_sort_key)
+    return playlist
+
+
+def find_next_media_file(path: str | Path) -> Path | None:
+    """Return the next media file in the same folder, wrapping from last back to first."""
+    current = Path(path)
+    try:
+        current = current.resolve()
+    except OSError:
+        pass
+    playlist = list_folder_playlist(current)
+    if not playlist:
+        return None
+    current_key = os.path.normcase(str(current))
+    for idx, entry in enumerate(playlist):
+        if os.path.normcase(str(entry)) == current_key:
+            return playlist[(idx + 1) % len(playlist)]
+    # The current file disappeared or is not a supported media file: start from the first.
+    return playlist[0]
 
 
 def find_cue_index_at(cues: list[SubtitleCue], start_times: list[int], time_ms: int) -> int:

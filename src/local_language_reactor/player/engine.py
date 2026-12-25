@@ -57,6 +57,7 @@ class MpvVideoWidget(QOpenGLWidget):
     duration_changed = Signal(int)  # milliseconds
     pause_changed = Signal(bool)
     file_loaded = Signal(str)
+    playback_ended = Signal(str)  # current media path when playback reaches EOF
     tracks_changed = Signal(list)
     mpv_sub_text_changed = Signal(str)
     _audio_check_requested = Signal(int, bool)  # delay_ms, force_reinit
@@ -70,6 +71,7 @@ class MpvVideoWidget(QOpenGLWidget):
         self._gl_proc_fn = None
         self._is_shutting_down = False
         self._current_path = ""
+        self._eof_notified = False
 
         # Audio self-healing state (long-pause WASAPI session recovery).
         self._has_audio_track = False
@@ -148,6 +150,19 @@ class MpvVideoWidget(QOpenGLWidget):
             if not self._is_shutting_down:
                 self._audio_check_requested.emit(AUDIO_DEVICE_CHECK_DELAY_MS, False)
                 self.file_loaded.emit(self._current_path)
+
+        @self.mpv.property_observer("eof-reached")
+        def _on_eof_reached(_name, val) -> None:
+            # With keep-open=yes libmpv pauses at EOF instead of unloading the file, so
+            # end-file is not emitted; eof-reached going true is the reliable signal.
+            if self._is_shutting_down:
+                return
+            if not bool(val):
+                self._eof_notified = False
+                return
+            if self._current_path and not self._eof_notified:
+                self._eof_notified = True
+                self.playback_ended.emit(self._current_path)
 
     def initializeGL(self) -> None:
         self._gl_proc_fn = mpv.MpvGlGetProcAddressFn(_get_gl_proc_address)
