@@ -479,6 +479,65 @@ def test_transcribe_video_retries_shifted_window_for_hallucination(tmp_path, mon
     assert recovered.start_ms >= 5000 and recovered.end_ms <= 35000
 
 
+def test_transcribe_video_retries_long_hallucination_group_across_whole_span(tmp_path, monkeypatch):
+    """A 90s hallucinated intro must also be retried near its end, not only its start."""
+    from array import array
+
+    video = tmp_path / "concert.mkv"
+    video.write_bytes(b"0")
+
+    class LongIntroModel:
+        def __init__(self) -> None:
+            self.window_starts: list[int] = []
+
+        def transcribe(self, source, **kwargs):
+            if isinstance(source, str):
+                return iter(
+                    [
+                        _FakeSeg(0.0, 30.0, "ご視聴ありがとうございました"),
+                        _FakeSeg(30.0, 60.0, "ご視聴ありがとうございました"),
+                        _FakeSeg(60.0, 90.0, "作詞・作曲・編曲 初音ミク"),
+                        _FakeSeg(90.0, 101.0, "できると思った 一人でやれると思った"),
+                    ]
+                ), _FakeInfo("ja", 130.0)
+            # Fake audio stores its absolute second in each sample so the model
+            # can tell which retry window it is transcribing.
+            window_start = int(float(source[0]))
+            self.window_starts.append(window_start)
+            if 70 <= window_start <= 85:
+                return iter(
+                    [
+                        _FakeSeg(
+                            80.0 - window_start,
+                            87.0 - window_start,
+                            "傷ついた心 引きずり歩いてた",
+                        ),
+                        # Fragment of the next real cue; must not create a
+                        # duplicate next to the existing full line.
+                        _FakeSeg(
+                            88.0 - window_start,
+                            92.0 - window_start,
+                            "できると思った",
+                        ),
+                    ]
+                ), _FakeInfo("ja", 30.0)
+            return iter(
+                [_FakeSeg(0.0, 30.0, "ご視聴ありがとうございました")]
+            ), _FakeInfo("ja", 30.0)
+
+    audio = array("f", (float(i // 16000) for i in range(130 * 16000)))
+    monkeypatch.setattr(gen, "_decode_audio_for_retry", lambda _vp: audio)
+    model = LongIntroModel()
+    result = transcribe_video(video, language="ja", model_size="tiny", model=model)
+    assert [c.text for c in result.cues] == [
+        "傷ついた心 引きずり歩いてた",
+        "できると思った 一人でやれると思った",
+    ]
+    assert any(start >= 70 for start in model.window_starts)
+    first = result.cues[0]
+    assert first.start_ms == 80_000 and first.end_ms == 87_000
+
+
 def test_transcribe_video_drops_unrecovered_stock_hallucination(tmp_path, monkeypatch):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"0")

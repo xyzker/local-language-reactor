@@ -183,6 +183,12 @@ _RETRY_WINDOW_SECONDS = 30.0
 # The +15s shift reliably recovers singing that a window starting at 275s turned
 # into "作詞・作曲・編曲 初音ミク" (real line appears around 290-304s).
 _RETRY_SHIFTS: tuple[float, ...] = (15.0, -10.0, 5.0, -15.0, 20.0)
+# Consecutive hallucinated windows can span much longer than 30s (e.g. a 90s
+# instrumental intro).  Slide extra overlapping windows across the whole span so
+# lyrics near its end are re-heard instead of only sampling around its start.
+_RETRY_SLIDE_SECONDS = 10.0
+_RETRY_SLIDE_MARGIN_SECONDS = 15.0
+_MAX_RETRY_WINDOWS_PER_GROUP = 32
 _MAX_RETRY_GROUPS = 40
 
 
@@ -271,6 +277,44 @@ def _decode_audio_for_retry(video_path: str | Path) -> Any | None:
         return None
 
 
+def _retry_window_starts(range_start: float, range_end: float, duration: float) -> list[float]:
+    """Return 30s-window starts covering a whole suspicious span.
+
+    The start-aligned shifts are tried first because they recover a single
+    hallucinated window well.  When the group spans more than one window, extra
+    windows slide across the entire range with overlap, otherwise singing hidden
+    near the end of a long hallucinated stretch (such as an instrumental intro)
+    is never heard by any retry window.
+    """
+    max_start = max(0.0, duration - 2.0)
+    starts: list[float] = []
+
+    def _add(start: float) -> None:
+        clamped = min(max(0.0, start), max_start)
+        if min(clamped + _RETRY_WINDOW_SECONDS, duration) - clamped < 2.0:
+            return
+        if any(abs(clamped - existing) < 1.0 for existing in starts):
+            return
+        if len(starts) >= _MAX_RETRY_WINDOWS_PER_GROUP:
+            return
+        starts.append(clamped)
+
+    for shift in _RETRY_SHIFTS:
+        _add(range_start + shift)
+
+    if range_end - range_start > _RETRY_WINDOW_SECONDS:
+        slide_start = max(0.0, range_start - _RETRY_SLIDE_MARGIN_SECONDS)
+        slide_limit = min(max_start, max(slide_start, range_end - 1.0))
+        current = slide_start
+        while current <= slide_limit + 1e-6:
+            _add(current)
+            if len(starts) >= _MAX_RETRY_WINDOWS_PER_GROUP:
+                break
+            current += _RETRY_SLIDE_SECONDS
+
+    return starts
+
+
 def _retry_suspicious_records(
     model: Any,
     audio: Any,
@@ -319,11 +363,18 @@ def _retry_suspicious_records(
             )
         ]
 
+        def _overlap(a: dict[str, Any], b: dict[str, Any]) -> float:
+            try:
+                return min(float(a.get("end", 0.0)), float(b.get("end", 0.0))) - max(
+                    float(a.get("start", 0.0)), float(b.get("start", 0.0))
+                )
+            except (TypeError, ValueError):
+                return 0.0
+
         attempts: list[list[dict[str, Any]]] = []
-        for shift in _RETRY_SHIFTS:
+        for window_start in _retry_window_starts(range_start, range_end, duration):
             if cancel_event is not None and cancel_event.is_set():
                 raise SubtitleGenerationCancelled("已取消字幕生成")
-            window_start = max(0.0, range_start + shift)
             window_end = min(duration, window_start + _RETRY_WINDOW_SECONDS)
             if window_end - window_start < 2.0:
                 continue
@@ -344,6 +395,8 @@ def _retry_suspicious_records(
                 if cancel_event is not None and cancel_event.is_set():
                     raise SubtitleGenerationCancelled("已取消字幕生成")
                 rec = _segment_record(seg, offset=window_start)
+                rec["_window_start"] = window_start
+                rec["_window_end"] = window_end
                 text = rec["text"]
                 if not text or _is_hallucination_text(text):
                     continue
@@ -351,6 +404,16 @@ def _retry_suspicious_records(
                 if mid < range_start or mid > range_end:
                     continue
                 if any(_texts_similar(text, c["text"]) for c in candidates):
+                    continue
+                # A shifted window can re-hear a shorter fragment of the real cue
+                # that follows the suspicious span; keep the existing full cue.
+                rec_text = _compact_text(text)
+                if any(
+                    _compact_text(str(neighbour.get("text", "")))
+                    and rec_text in _compact_text(str(neighbour.get("text", "")))
+                    and _overlap(rec, neighbour) > 0.2
+                    for _neighbour_idx, neighbour in neighbours
+                ):
                     continue
                 candidates.append(rec)
             attempts.append(candidates)
@@ -367,16 +430,40 @@ def _retry_suspicious_records(
                 and any(_texts_similar(text, c["text"]) for c in other)
             )
 
-        best: list[dict[str, Any]] | None = None
-        best_score = 0
+        # Merge confirmed recoveries from every window (a long span may hide
+        # several lines in different windows), preferring the longest complete
+        # line and dropping overlapping duplicate fragments.
+        confirmed: list[dict[str, Any]] = []
         for attempt_idx, candidates in enumerate(attempts):
-            confirmed = [
-                c for c in candidates if _support(attempt_idx, c) >= 1
-            ]
-            score = sum(len(_compact_text(c["text"])) for c in confirmed)
-            if score > best_score:
-                best_score = score
-                best = confirmed
+            for candidate in candidates:
+                if _support(attempt_idx, candidate) >= 1:
+                    confirmed.append(candidate)
+        # Stable sort: equal-length duplicates keep the earliest window in the
+        # attempt order (the start-aligned shifts come first).
+        confirmed.sort(key=lambda c: -len(_compact_text(c["text"])))
+        def _windows_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+            try:
+                return min(float(a["_window_end"]), float(b["_window_end"])) > max(
+                    float(a["_window_start"]), float(b["_window_start"])
+                )
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        best: list[dict[str, Any]] = []
+        for candidate in confirmed:
+            cand_text = _compact_text(candidate["text"])
+            duplicated = False
+            for existing in best:
+                if not _texts_similar(cand_text, existing["text"]):
+                    continue
+                if _overlap(candidate, existing) > 0.2 or _windows_overlap(
+                    candidate, existing
+                ):
+                    duplicated = True
+                    break
+            if not duplicated:
+                best.append(candidate)
+
         if best:
             replacements[indices[0]] = best
             for idx in indices[1:]:
@@ -396,15 +483,7 @@ def _retry_suspicious_records(
                         or neighbour_text not in rec_text
                     ):
                         continue
-                    try:
-                        overlap = min(
-                            float(recovered["end"]), float(neighbour.get("end", 0.0))
-                        ) - max(
-                            float(recovered["start"]), float(neighbour.get("start", 0.0))
-                        )
-                    except (TypeError, ValueError):
-                        overlap = 0.0
-                    if overlap > 0.2:
+                    if _overlap(recovered, neighbour) > 0.2:
                         replacements[neighbour_idx] = []
         else:
             # No speech could be recovered inside this span: remove known stock
