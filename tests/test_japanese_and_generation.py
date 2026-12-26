@@ -379,6 +379,20 @@ def test_segments_to_cues_keeps_high_no_speech_real_lines():
     assert [c.text for c in cues] == ["誰もいない", "チョコレート"]
 
 
+def test_segments_to_cues_drops_stretched_goodnight_hallucination_only():
+    # Whisper large-v3 hallucinates "おやすみなさい" over silent/noisy 30s windows in
+    # adult audio.  A genuine short "おやすみなさい" must be kept.
+    cues = segments_to_cues(
+        [
+            {"start": 100.0, "end": 130.0, "text": "おやすみなさい", "no_speech_prob": 0.35},
+            {"start": 160.0, "end": 190.0, "text": "おすすめの動画をご覧ください", "no_speech_prob": 0.4},
+            {"start": 200.0, "end": 202.0, "text": "おやすみなさい", "no_speech_prob": 0.2},
+        ]
+    )
+    assert [c.text for c in cues] == ["おやすみなさい"]
+    assert cues[0].start_ms == 200_000 and cues[0].end_ms == 202_000
+
+
 def test_load_whisper_srt_clamps_stretched_cues(tmp_path):
     stretched = tmp_path / "Show.whisper.ja.srt"
     stretched.write_text(
@@ -558,6 +572,29 @@ def test_transcribe_video_drops_unrecovered_stock_hallucination(tmp_path, monkey
         video, language="ja", model_size="tiny", model=NoRecoveryModel()
     )
     assert [c.text for c in result.cues] == ["忘れない 君と過ごした日々"]
+
+
+def test_transcribe_video_does_not_accept_goodnight_hallucination_as_recovery(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"0")
+
+    class RetryHallucinationModel:
+        def transcribe(self, source, **kwargs):
+            if isinstance(source, str):
+                return iter(
+                    [
+                        _FakeSeg(0.0, 22.0, "作詞・作曲・編曲 初音ミク"),
+                        _FakeSeg(30.0, 33.0, "本当の台詞"),
+                    ]
+                ), _FakeInfo("ja", 40.0)
+            # Shifted retries of the silent span hallucinate a full-window goodnight.
+            return iter([_FakeSeg(0.0, 30.0, "おやすみなさい")]), _FakeInfo("ja", 30.0)
+
+    monkeypatch.setattr(gen, "_decode_audio_for_retry", lambda _vp: [0.0] * (40 * 16000))
+    result = transcribe_video(
+        video, language="ja", model_size="tiny", model=RetryHallucinationModel()
+    )
+    assert [c.text for c in result.cues] == ["本当の台詞"]
 
 
 def test_generation_cancel_and_missing_video(tmp_path):

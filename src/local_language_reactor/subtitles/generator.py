@@ -178,6 +178,22 @@ _HALLUCINATION_SNIPPETS: tuple[str, ...] = (
     "subtitlesby",
     "amara.org",
 )
+# Short everyday phrases that Whisper also hallucinates over silence/noise (very
+# common in adult audio: moaning/breathing gets decoded as "おやすみなさい").
+# They are legitimate lines when spoken normally, so only drop them when Whisper
+# stretches one across most of a 30s window: a real utterance lasts a couple of
+# seconds, while these hallucinations fill the whole window.
+_STRETCHED_HALLUCINATION_PHRASES: tuple[str, ...] = (
+    "おやすみなさい",
+    "おやすみ",
+    "お疲れ様でした",
+    "おつかれさまでした",
+    "おすすめの動画をご覧ください",
+    "次の動画でお会いしましょう",
+    "チェックしてみる",
+    "この動画の字幕は視聴者によって作成されました",
+)
+_STRETCHED_HALLUCINATION_MIN_SECONDS = 8.0
 _RETRY_WINDOW_SECONDS = 30.0
 # Shift the 30s Whisper window so a hallucination-prone alignment is not reused.
 # The +15s shift reliably recovers singing that a window starting at 275s turned
@@ -199,6 +215,27 @@ def _compact_text(text: str) -> str:
 def _is_hallucination_text(text: str) -> bool:
     compact = _compact_text(text)
     return any(snippet in compact for snippet in _HALLUCINATION_SNIPPETS)
+
+
+_STRETCHED_HALLUCINATION_TEXTS = frozenset(
+    _compact_text(phrase).strip("。、,.!?！？…‥")
+    for phrase in _STRETCHED_HALLUCINATION_PHRASES
+)
+
+
+def _is_stretched_hallucination(record: dict[str, Any]) -> bool:
+    """True when a short everyday phrase is stretched over a long window."""
+    text = _compact_text(_clean_segment_text(record.get("text", ""))).strip(
+        "。、,.!?！？…‥"
+    )
+    if text not in _STRETCHED_HALLUCINATION_TEXTS:
+        return False
+    try:
+        start = float(record.get("start", 0.0) or 0.0)
+        end = float(record.get("end", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return end - start >= _STRETCHED_HALLUCINATION_MIN_SECONDS
 
 
 def _is_silence_hallucination(text: str, no_speech_prob: Any) -> bool:
@@ -232,7 +269,10 @@ def _is_suspicious_record(record: dict[str, Any]) -> bool:
 
     Only strings from ``_HALLUCINATION_SNIPPETS`` are retried: triggering on every
     long/low-text segment replaced real dialogue with newly hallucinated text when
-    overlapping shifts hallucinated the same thing.
+    overlapping shifts hallucinated the same thing.  Stretched everyday phrases
+    (``_STRETCHED_HALLUCINATION_PHRASES``) are dropped directly in
+    ``segments_to_cues`` instead: retrying a 30s non-speech window mostly just
+    produces more hallucinations and costs another pass over the audio.
     """
     return _is_hallucination_text(_clean_segment_text(record.get("text", "")))
 
@@ -398,7 +438,7 @@ def _retry_suspicious_records(
                 rec["_window_start"] = window_start
                 rec["_window_end"] = window_end
                 text = rec["text"]
-                if not text or _is_hallucination_text(text):
+                if not text or _is_hallucination_text(text) or _is_stretched_hallucination(rec):
                     continue
                 mid = (rec["start"] + rec["end"]) / 2.0
                 if mid < range_start or mid > range_end:
@@ -489,7 +529,9 @@ def _retry_suspicious_records(
             # No speech could be recovered inside this span: remove known stock
             # hallucinations instead of showing them for their whole clamped span.
             for idx in indices:
-                if _is_hallucination_text(str(records[idx].get("text", ""))):
+                if _is_hallucination_text(str(records[idx].get("text", ""))) or _is_stretched_hallucination(
+                    records[idx]
+                ):
                     replacements[idx] = []
 
     if not replacements:
@@ -515,16 +557,19 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
         text = _clean_segment_text(_segment_value(seg, "text", ""))
         if not text:
             continue
-        # Whisper emits stock "thanks for watching" phrases over long instrumental or
-        # silent stretches, flagged by a very high no_speech_prob.  Do NOT drop every
-        # high-no_speech segment: singing/dialogue over loud BGM routinely reaches
-        # 0.8-0.95 and would lose real lines.  Only drop known stock phrases.
-        if _is_silence_hallucination(text, _segment_value(seg, "no_speech_prob", None)):
-            continue
         try:
             start = float(_segment_value(seg, "start", 0.0) or 0.0)
             end = float(_segment_value(seg, "end", 0.0) or 0.0)
         except (TypeError, ValueError):
+            continue
+        # Whisper emits stock "thanks for watching" phrases over long instrumental or
+        # silent stretches, flagged by a very high no_speech_prob.  Do NOT drop every
+        # high-no_speech segment: singing/dialogue over loud BGM routinely reaches
+        # 0.8-0.95 and would lose real lines.  Only drop known stock phrases, plus
+        # everyday phrases that shockingly span a full 30s non-speech window.
+        if _is_silence_hallucination(text, _segment_value(seg, "no_speech_prob", None)):
+            continue
+        if _is_stretched_hallucination({"start": start, "end": end, "text": text}):
             continue
         start_ms = max(0, int(round(start * 1000)))
         end_ms = max(start_ms + 200, int(round(end * 1000)))
