@@ -10,9 +10,11 @@ first time a given size is used and then runs offline.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import sysconfig
 import threading
+from difflib import SequenceMatcher
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -159,6 +161,269 @@ def _clean_segment_text(raw: Any) -> str:
     return " ".join(text.split())
 
 
+# Stock phrases Whisper hallucinates during long instrumental/silent stretches.
+# These strings are shared by the post-filter (drop when no_speech_prob is high) and
+# the recovery pass (re-transcribe with a shifted window when one appears).
+_HALLUCINATION_SNIPPETS: tuple[str, ...] = (
+    "ご視聴ありがとうございました",
+    "ご視聴頂きありがとうございました",
+    "チャンネル登録",
+    "高評価",
+    "作詞・作曲・編曲",
+    "soundhodori",
+    "사운드호돌이",
+    "instagram&twitter",
+    "thanksforwatching",
+    "pleasesubscribe",
+    "subtitlesby",
+    "amara.org",
+)
+_RETRY_WINDOW_SECONDS = 30.0
+# Shift the 30s Whisper window so a hallucination-prone alignment is not reused.
+# The +15s shift reliably recovers singing that a window starting at 275s turned
+# into "作詞・作曲・編曲 初音ミク" (real line appears around 290-304s).
+_RETRY_SHIFTS: tuple[float, ...] = (15.0, -10.0, 5.0, -15.0, 20.0)
+_MAX_RETRY_GROUPS = 40
+
+
+def _compact_text(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def _is_hallucination_text(text: str) -> bool:
+    compact = _compact_text(text)
+    return any(snippet in compact for snippet in _HALLUCINATION_SNIPPETS)
+
+
+def _is_silence_hallucination(text: str, no_speech_prob: Any) -> bool:
+    if no_speech_prob is None:
+        return False
+    try:
+        prob = float(no_speech_prob)
+    except (TypeError, ValueError):
+        return False
+    return prob > 0.8 and _is_hallucination_text(text)
+
+
+def _segment_record(seg: Any, offset: float = 0.0) -> dict[str, Any]:
+    try:
+        start = offset + float(_segment_value(seg, "start", 0.0) or 0.0)
+        end = offset + float(_segment_value(seg, "end", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        start, end = offset, offset
+    return {
+        "start": start,
+        "end": end,
+        "text": _clean_segment_text(_segment_value(seg, "text", "")),
+        "no_speech_prob": _segment_value(seg, "no_speech_prob", None),
+        "avg_logprob": _segment_value(seg, "avg_logprob", None),
+        "compression_ratio": _segment_value(seg, "compression_ratio", None),
+    }
+
+
+def _is_suspicious_record(record: dict[str, Any]) -> bool:
+    """True for known Whisper stock hallucinations that deserve a retry.
+
+    Only strings from ``_HALLUCINATION_SNIPPETS`` are retried: triggering on every
+    long/low-text segment replaced real dialogue with newly hallucinated text when
+    overlapping shifts hallucinated the same thing.
+    """
+    return _is_hallucination_text(_clean_segment_text(record.get("text", "")))
+
+
+def _suspicious_groups(records: list[dict[str, Any]]) -> list[list[int]]:
+    groups: list[list[int]] = []
+    for idx, record in enumerate(records):
+        if not _is_suspicious_record(record):
+            continue
+        if groups and groups[-1][-1] == idx - 1:
+            prev = records[idx - 1]
+            try:
+                gap = float(record.get("start", 0.0)) - float(prev.get("end", 0.0))
+            except (TypeError, ValueError):
+                gap = 999.0
+            if gap <= 1.5:
+                groups[-1].append(idx)
+                continue
+        groups.append([idx])
+    return groups
+
+
+def _texts_similar(a: str, b: str) -> bool:
+    ca, cb = _compact_text(a), _compact_text(b)
+    if not ca or not cb:
+        return False
+    if ca == cb or ca in cb or cb in ca:
+        return True
+    match = SequenceMatcher(None, ca, cb, autojunk=False).find_longest_match(
+        0, len(ca), 0, len(cb)
+    )
+    return match.size >= max(3, min(len(ca), len(cb)) // 2)
+
+
+def _decode_audio_for_retry(video_path: str | Path) -> Any | None:
+    """Decode audio once for shifted-window retries; None if decoding is unavailable."""
+    try:
+        from faster_whisper.audio import decode_audio  # type: ignore[import-not-found]
+
+        return decode_audio(str(video_path), sampling_rate=16000)
+    except Exception:
+        return None
+
+
+def _retry_suspicious_records(
+    model: Any,
+    audio: Any,
+    records: list[dict[str, Any]],
+    transcribe_kwargs: dict[str, Any],
+    cancel_event: threading.Event | None = None,
+) -> list[dict[str, Any]]:
+    """Recover lyrics/speech swallowed by hallucinated 30s Whisper windows.
+
+    Each suspicious group is re-transcribed from several shifted 30s slices of the
+    already-decoded audio.  Recovered segments replace the hallucination only when
+    they land inside the suspicious time range, are not themselves stock
+    hallucinations, and do not duplicate a line that already exists next to it.
+    """
+    groups = _suspicious_groups(records)
+    if not groups:
+        return records
+    try:
+        duration = len(audio) / 16000.0
+    except Exception:
+        return records
+    if duration <= 0:
+        return records
+
+    replacements: dict[int, list[dict[str, Any]]] = {}
+    for indices in groups[:_MAX_RETRY_GROUPS]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SubtitleGenerationCancelled("已取消字幕生成")
+        first = records[indices[0]]
+        last = records[indices[-1]]
+        try:
+            range_start = float(first.get("start", 0.0))
+            range_end = float(last.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if range_end <= range_start:
+            continue
+        group_set = set(indices)
+        neighbours = [
+            (i, r)
+            for i, r in enumerate(records)
+            if i not in group_set
+            and (
+                abs(float(r.get("start", 0.0)) - range_end) < 12.0
+                or abs(range_start - float(r.get("end", 0.0))) < 12.0
+            )
+        ]
+
+        attempts: list[list[dict[str, Any]]] = []
+        for shift in _RETRY_SHIFTS:
+            if cancel_event is not None and cancel_event.is_set():
+                raise SubtitleGenerationCancelled("已取消字幕生成")
+            window_start = max(0.0, range_start + shift)
+            window_end = min(duration, window_start + _RETRY_WINDOW_SECONDS)
+            if window_end - window_start < 2.0:
+                continue
+            if window_end <= range_start or window_start >= range_end:
+                continue
+            start_sample = int(round(window_start * 16000))
+            end_sample = int(round(window_end * 16000))
+            clip = audio[start_sample:end_sample]
+            try:
+                seg_iter, _info = model.transcribe(clip, **transcribe_kwargs)
+                retry_segments = list(seg_iter)
+            except SubtitleGenerationCancelled:
+                raise
+            except Exception:
+                continue
+            candidates: list[dict[str, Any]] = []
+            for seg in retry_segments:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise SubtitleGenerationCancelled("已取消字幕生成")
+                rec = _segment_record(seg, offset=window_start)
+                text = rec["text"]
+                if not text or _is_hallucination_text(text):
+                    continue
+                mid = (rec["start"] + rec["end"]) / 2.0
+                if mid < range_start or mid > range_end:
+                    continue
+                if any(_texts_similar(text, c["text"]) for c in candidates):
+                    continue
+                candidates.append(rec)
+            attempts.append(candidates)
+
+        # Accept only text that appears in at least two shifted windows: a real
+        # lyric is transcribed again by an overlapping shift, while a one-off
+        # hallucination (e.g. "サブタイトル キミノミヤ") usually is not.
+        def _support(attempt_idx: int, candidate: dict[str, Any]) -> int:
+            text = candidate["text"]
+            return sum(
+                1
+                for j, other in enumerate(attempts)
+                if j != attempt_idx
+                and any(_texts_similar(text, c["text"]) for c in other)
+            )
+
+        best: list[dict[str, Any]] | None = None
+        best_score = 0
+        for attempt_idx, candidates in enumerate(attempts):
+            confirmed = [
+                c for c in candidates if _support(attempt_idx, c) >= 1
+            ]
+            score = sum(len(_compact_text(c["text"])) for c in confirmed)
+            if score > best_score:
+                best_score = score
+                best = confirmed
+        if best:
+            replacements[indices[0]] = best
+            for idx in indices[1:]:
+                replacements[idx] = []
+            # A shifted window may recover a longer line that also includes the
+            # next cue's text (e.g. "いつの日も君は僕の味方" vs "君は僕の味方");
+            # drop that now-duplicated neighbour instead of showing both.
+            for recovered in best:
+                rec_text = _compact_text(recovered["text"])
+                if not rec_text:
+                    continue
+                for neighbour_idx, neighbour in neighbours:
+                    neighbour_text = _compact_text(str(neighbour.get("text", "")))
+                    if (
+                        not neighbour_text
+                        or len(rec_text) <= len(neighbour_text)
+                        or neighbour_text not in rec_text
+                    ):
+                        continue
+                    try:
+                        overlap = min(
+                            float(recovered["end"]), float(neighbour.get("end", 0.0))
+                        ) - max(
+                            float(recovered["start"]), float(neighbour.get("start", 0.0))
+                        )
+                    except (TypeError, ValueError):
+                        overlap = 0.0
+                    if overlap > 0.2:
+                        replacements[neighbour_idx] = []
+        else:
+            # No speech could be recovered inside this span: remove known stock
+            # hallucinations instead of showing them for their whole clamped span.
+            for idx in indices:
+                if _is_hallucination_text(str(records[idx].get("text", ""))):
+                    replacements[idx] = []
+
+    if not replacements:
+        return records
+    recovered: list[dict[str, Any]] = []
+    for idx, record in enumerate(records):
+        if idx in replacements:
+            recovered.extend(replacements[idx])
+        else:
+            recovered.append(record)
+    return recovered
+
+
 def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
     """Convert faster-whisper segments (objects or dicts) into clean non-overlapping cues.
 
@@ -172,15 +437,11 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
         if not text:
             continue
         # Whisper emits stock "thanks for watching" phrases over long instrumental or
-        # silent stretches, flagged by a very high no_speech_prob. Drop those while
-        # keeping real singing (whose no_speech_prob stays well below this threshold).
-        no_speech = _segment_value(seg, "no_speech_prob", None)
-        if no_speech is not None:
-            try:
-                if float(no_speech) > 0.8:
-                    continue
-            except (TypeError, ValueError):
-                pass
+        # silent stretches, flagged by a very high no_speech_prob.  Do NOT drop every
+        # high-no_speech segment: singing/dialogue over loud BGM routinely reaches
+        # 0.8-0.95 and would lose real lines.  Only drop known stock phrases.
+        if _is_silence_hallucination(text, _segment_value(seg, "no_speech_prob", None)):
+            continue
         try:
             start = float(_segment_value(seg, "start", 0.0) or 0.0)
             end = float(_segment_value(seg, "end", 0.0) or 0.0)
@@ -312,6 +573,10 @@ def transcribe_video(
         "vad_filter": False,
         "beam_size": 5,
         "condition_on_previous_text": False,
+        # The default 0.6 drops an entire 30s window whenever singing over BGM is
+        # misclassified as non-speech (no_speech_prob > 0.6 and low logprob).
+        # Only skip windows the model is almost certain contain no speech.
+        "no_speech_threshold": 0.95,
     }
     if lang != "auto":
         kwargs["language"] = lang
@@ -383,7 +648,25 @@ def transcribe_video(
     if cancel_event is not None and cancel_event.is_set():
         raise SubtitleGenerationCancelled("已取消字幕生成")
 
-    cues = segments_to_cues(raw_segments)
+    records = [_segment_record(seg) for seg in raw_segments]
+    suspect_groups = _suspicious_groups(records)
+    if suspect_groups:
+        retry_audio = _decode_audio_for_retry(vp)
+        if retry_audio is not None:
+            if status_callback:
+                status_callback(
+                    f"检测到 {len(suspect_groups)} 个疑似幻觉片段，正在偏移窗口重新识别..."
+                )
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["language"] = detected
+            try:
+                records = _retry_suspicious_records(
+                    model, retry_audio, records, retry_kwargs, cancel_event=cancel_event
+                )
+            finally:
+                del retry_audio
+
+    cues = segments_to_cues(records)
     if not cues:
         raise SubtitleGenerationError("未识别到可用的语音内容（视频可能没有对白或音轨）。")
 

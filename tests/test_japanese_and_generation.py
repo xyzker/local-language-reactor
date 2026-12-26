@@ -362,8 +362,21 @@ def test_segments_to_cues_drops_silence_hallucinations_and_caps_stretched_spans(
     )
     assert [c.text for c in cues] == ["短い歌詞", "次の歌詞"]
     # A 60-second span on a tiny line is clamped to a plausible display duration.
-    assert cues[0].end_ms - cues[0].start_ms <= 10_000
+    assert cues[0].end_ms - cues[0].start_ms <= 12_000
     assert cues[1].end_ms == 76_000
+
+
+def test_segments_to_cues_keeps_high_no_speech_real_lines():
+    # Singing/dialogue over loud BGM often gets no_speech_prob > 0.8; only stock
+    # hallucinations should be dropped, not real lines.
+    cues = segments_to_cues(
+        [
+            {"start": 1.0, "end": 4.0, "text": "誰もいない", "no_speech_prob": 0.82},
+            {"start": 5.0, "end": 8.0, "text": "チョコレート", "no_speech_prob": 0.9},
+            {"start": 9.0, "end": 12.0, "text": "ご視聴ありがとうございました", "no_speech_prob": 0.9},
+        ]
+    )
+    assert [c.text for c in cues] == ["誰もいない", "チョコレート"]
 
 
 def test_load_whisper_srt_clamps_stretched_cues(tmp_path):
@@ -403,6 +416,7 @@ def test_generate_subtitles_for_video_auto_japanese(tmp_path):
     )
     assert result.language == "ja"
     assert fake.kwargs and fake.kwargs.get("vad_filter") is False
+    assert fake.kwargs.get("no_speech_threshold") == 0.95
     assert "language" not in fake.kwargs
     assert result.output_path == tmp_path / "anime.whisper.ja.srt"
     assert result.output_path.is_file()
@@ -429,6 +443,62 @@ def test_generate_subtitles_explicit_english_and_unsupported_detection(tmp_path)
     fake_empty = _FakeModel([], _FakeInfo("en", 2.0))
     with pytest.raises(SubtitleGenerationError, match="未识别"):
         transcribe_video(video, language="auto", model_size="tiny", model=fake_empty)
+
+
+def test_transcribe_video_retries_shifted_window_for_hallucination(tmp_path, monkeypatch):
+    """A 30s hallucination window is retried with shifted 30s slices to recover lyrics."""
+    video = tmp_path / "concert.avi"
+    video.write_bytes(b"0")
+
+    class RetryModel:
+        def __init__(self):
+            self.calls = []
+
+        def transcribe(self, source, **kwargs):
+            initial = isinstance(source, str)
+            self.calls.append(initial)
+            if initial:
+                return iter(
+                    [
+                        _FakeSeg(5.0, 35.0, "作詞・作曲・編曲 初音ミク"),
+                        _FakeSeg(35.42, 40.42, "君は僕の味方"),
+                    ]
+                ), _FakeInfo("ja", 50.0)
+            # Every shifted clip returns the real lyric relative to the clip start.
+            return iter([_FakeSeg(0.0, 13.3, "いつだって一緒だった")]), _FakeInfo("ja", 30.0)
+
+    monkeypatch.setattr(gen, "_decode_audio_for_retry", lambda _vp: [0.0] * (50 * 16000))
+    model = RetryModel()
+    result = transcribe_video(video, language="ja", model_size="tiny", model=model)
+    assert model.calls[0] is True and len(model.calls) > 1
+    texts = [c.text for c in result.cues]
+    assert "作詞・作曲・編曲 初音ミク" not in texts
+    assert "いつだって一緒だった" in texts
+    assert "君は僕の味方" in texts
+    recovered = next(c for c in result.cues if c.text == "いつだって一緒だった")
+    assert recovered.start_ms >= 5000 and recovered.end_ms <= 35000
+
+
+def test_transcribe_video_drops_unrecovered_stock_hallucination(tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"0")
+
+    class NoRecoveryModel:
+        def transcribe(self, source, **kwargs):
+            if isinstance(source, str):
+                return iter(
+                    [
+                        _FakeSeg(0.0, 22.0, "作詞・作曲・編曲 初音ミク"),
+                        _FakeSeg(22.0, 30.0, "忘れない 君と過ごした日々"),
+                    ]
+                ), _FakeInfo("ja", 40.0)
+            return iter([]), _FakeInfo("ja", 30.0)
+
+    monkeypatch.setattr(gen, "_decode_audio_for_retry", lambda _vp: [0.0] * (40 * 16000))
+    result = transcribe_video(
+        video, language="ja", model_size="tiny", model=NoRecoveryModel()
+    )
+    assert [c.text for c in result.cues] == ["忘れない 君と過ごした日々"]
 
 
 def test_generation_cancel_and_missing_video(tmp_path):

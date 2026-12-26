@@ -173,9 +173,14 @@ WHISPER_FILENAME_TAG = ".whisper."
 
 
 def max_plausible_cue_duration_ms(text: str) -> int:
-    """Generous upper bound for how long a cue's text can reasonably stay on screen."""
+    """Generous upper bound for how long a cue's text can reasonably stay on screen.
+
+    Slow ballad lines can easily take 10-14 seconds even with a short text, so keep
+    at least 12 seconds before clamping; only truly stretched segments (usually
+    hallucinations spanning a whole 30s Whisper window) get shortened.
+    """
     compact = re.sub(r"\s+", "", text or "")
-    return max(8_000, min(25_000, 2_000 + 400 * len(compact)))
+    return max(12_000, min(30_000, 3_000 + 700 * len(compact)))
 
 
 def clamp_long_cue_durations(cues: list[SubtitleCue]) -> list[SubtitleCue]:
