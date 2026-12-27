@@ -20,6 +20,8 @@ from pathlib import Path
 import httpx
 from PySide6.QtGui import QImage
 
+from local_language_reactor.audio.cover import sanitize_cover_stem
+
 USER_AGENT = "LocalLanguageReactor/1.1.0 (local desktop player)"
 NETEASE_HEADERS = {
     "User-Agent": (
@@ -282,14 +284,12 @@ def _detect_extension(data: bytes) -> str:
 
 
 def _target_cover_path(directory: Path, preferred_stem: str, album: str, ext: str) -> Path:
-    album_norm = _normalize(album)
-    if album_norm:
-        # If the folder itself is named after the album, a shared cover.jpg/png benefits
-        # every track in that album folder and is the convention most players understand.
-        for ancestor in (directory, directory.parent, directory.parent.parent):
-            if _normalize(ancestor.name) == album_norm:
-                return directory / f"cover.{ext}"
-    stem = str(preferred_stem or "").strip() or "cover"
+    # Album-named covers (e.g. ため息.jpg) are shared by every track in the folder, even
+    # when the folder itself carries a prefix/suffix such as "[2003] ため息".
+    album_stem = sanitize_cover_stem(album)
+    if album_stem:
+        return directory / f"{album_stem}.{ext}"
+    stem = sanitize_cover_stem(preferred_stem) or "cover"
     return directory / f"{stem}.{ext}"
 
 
@@ -317,8 +317,10 @@ def download_album_cover(
 ) -> CoverDownloadResult:
     """Search and save an album cover next to the music file.
 
-    The returned path is either a shared ``cover.jpg``/``cover.png`` (when the folder is
-    named after the album) or ``<preferred_stem>.<ext>``.  Both are auto-discovered by
+    The returned path is named after the album (``<album>.<ext>``, e.g. ``ため息.jpg``)
+    when album metadata is available so every track in the same folder shares it;
+    otherwise it falls back to ``<preferred_stem>.<ext>``.  Both album-named and
+    song-named covers are auto-discovered by
     :func:`local_language_reactor.audio.cover.extract_album_art`.
     """
     title = str(title or "").strip()

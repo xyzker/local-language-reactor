@@ -798,10 +798,6 @@ class MainWindow(QMainWindow):
             album = album or str(mpv_tags.get("album") or "").strip()
         return title or stem_title, artist or stem_artist, album
 
-    def _basic_music_info(self, path: str | Path) -> tuple[str, str]:
-        title, artist, _album = self._resolve_music_info(path, None)
-        return title, artist
-
     def _current_media_tags(self) -> dict[str, str]:
         """Merged metadata used to pre-fill lyric search (embedded tags + sidecar LRC tags)."""
         if not self._video_path:
@@ -832,12 +828,18 @@ class MainWindow(QMainWindow):
         title, artist, _album = self._resolve_music_info(path, mpv_tags)
         self._stage.set_track_info(title, artist)
 
-    def _start_cover_art_load(self, path: str) -> None:
+    def _start_cover_art_load(self, path: str, album: str = "") -> None:
         """Extract embedded/sidecar album art in the background so opening music stays instant."""
+        if not album:
+            try:
+                album = self._resolve_music_info(path, None)[2]
+            except Exception:
+                album = ""
+
         def _worker() -> None:
             image = None
             try:
-                image = extract_album_art(path)
+                image = extract_album_art(path, album=album)
             except Exception:
                 image = None
             self._cover_art_ready.emit(path, image)
@@ -1501,11 +1503,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{title_prefix}{vp.name} - {APP_NAME}")
         self._stage.set_has_media(True)
         self._stage.set_cover_image(None)
-        stage_title, stage_artist = self._basic_music_info(vp)
+        stage_title, stage_artist, stage_album = self._resolve_music_info(vp, None)
         self._stage.set_media_mode(audio_only, stage_title, stage_artist)
         if audio_only:
             self._brightness_popup.hide()
-            self._start_cover_art_load(resolved)
+            self._start_cover_art_load(resolved, stage_album)
         self._btn_brightness.setEnabled(not audio_only)
         self._act_download_cover.setEnabled(audio_only)
         self._hide_tooltip(resume=False)

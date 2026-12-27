@@ -474,6 +474,29 @@ def test_extract_album_art_embedded_and_sidecar(tmp_path):
     cover2 = extract_album_art(wav)
     assert cover2 is not None and (cover2.width(), cover2.height()) == (64, 48)
 
+    # Album-named sidecar images are shared by every track in the folder, even when
+    # the folder name carries a prefix such as "[2003] ため息".
+    album_dir = tmp_path / "柴田淳" / "专辑" / "[2003] ため息"
+    album_dir.mkdir(parents=True)
+    track = album_dir / "01 夢.wav"
+    track.write_bytes(
+        _build_riff_wav_with_info(
+            title=b"\x89\xf4",
+            artist=b"\xb2\xf1\xcc\xef\xb4\xbe",
+            album=b"\xa4\xbf\xa4\xe1\xcf\xa2",
+        )
+    )
+    assert extract_album_art(track) is None
+    assert image.save(str(album_dir / "ため息.png"))
+    shared = extract_album_art(track)
+    assert shared is not None and (shared.width(), shared.height()) == (64, 48)
+    # An explicit album hint resolves album-named covers for tagless tracks too.
+    other = album_dir / "02 隣の部屋.mp3"
+    other.write_bytes(b"not-real-audio")
+    assert extract_album_art(other) is None
+    shared2 = extract_album_art(other, album="ため息")
+    assert shared2 is not None and (shared2.width(), shared2.height()) == (64, 48)
+
 
 def test_gui_wav_tags_override_garbled_mpv_metadata_and_cover_art_displays(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
@@ -497,7 +520,13 @@ def test_gui_wav_tags_override_garbled_mpv_metadata_and_cover_art_displays(tmp_p
     cover_image.fill(QColor(20, 160, 220))
     from local_language_reactor.ui import main_window as main_window_mod
 
-    monkeypatch.setattr(main_window_mod, "extract_album_art", lambda _path: cover_image)
+    seen_albums: list[str] = []
+
+    def fake_extract(_path, **kwargs):
+        seen_albums.append(str(kwargs.get("album") or ""))
+        return cover_image
+
+    monkeypatch.setattr(main_window_mod, "extract_album_art", fake_extract)
 
     win = MainWindow()
     win.resize(1100, 700)
@@ -522,6 +551,7 @@ def test_gui_wav_tags_override_garbled_mpv_metadata_and_cover_art_displays(tmp_p
         assert win._is_audio_only
         assert backdrop._title.text() == "夢"
         assert backdrop._artist.text() == "柴田淳"
+        assert seen_albums == ["ため息"]
 
         win.open_subtitle_studio(4)
         dlg = win._sub_dialog
@@ -594,7 +624,7 @@ def _jpeg_bytes(tmp_path: Path, color: QColor) -> bytes:
     return data
 
 
-def test_cover_download_ranks_exact_match_and_saves_album_folder_cover(tmp_path, monkeypatch):
+def test_cover_download_ranks_exact_match_and_saves_album_named_cover(tmp_path, monkeypatch):
     from local_language_reactor.audio import cover_download as cd
 
     app = _ensure_qt_app()
@@ -648,20 +678,20 @@ def test_cover_download_ranks_exact_match_and_saves_album_folder_cover(tmp_path,
         return httpx.Response(404)
 
     monkeypatch.setattr(cd, "_client", lambda timeout: httpx.Client(transport=httpx.MockTransport(handler)))
-    album_dir = tmp_path / "柴田淳" / "ため息"
+    album_dir = tmp_path / "柴田淳" / "专辑" / "[2003] ため息"
     album_dir.mkdir(parents=True)
     result = cd.download_album_cover(
         "夢", "柴田淳", "ため息", dest_dir=album_dir, preferred_stem="01 夢"
     )
     assert result.source == "网易云音乐"
-    assert result.path == album_dir / "cover.jpg"
+    assert result.path == album_dir / "ため息.jpg"
     assert result.path.is_file()
     assert "album.jpg" in result.image_url
     loaded = QImage(str(result.path))
     assert not loaded.isNull() and loaded.width() == 48
 
 
-def test_cover_download_falls_back_to_itunes_and_uses_same_stem(tmp_path, monkeypatch):
+def test_cover_download_falls_back_to_itunes_and_uses_album_name(tmp_path, monkeypatch):
     from local_language_reactor.audio import cover_download as cd
 
     app = _ensure_qt_app()
@@ -698,7 +728,7 @@ def test_cover_download_falls_back_to_itunes_and_uses_same_stem(tmp_path, monkey
         "Lemon", "Kenshi Yonezu", "STRAY SHEEP", dest_dir=out_dir, preferred_stem="Kenshi Yonezu - Lemon"
     )
     assert result.source == "iTunes"
-    assert result.path == out_dir / "Kenshi Yonezu - Lemon.jpg"
+    assert result.path == out_dir / "STRAY SHEEP.jpg"
     assert result.path.is_file()
     assert any("600x600bb.jpg" in url for url in seen_urls)
     assert not (out_dir / "cover.jpg").exists()
@@ -714,7 +744,7 @@ def test_gui_download_album_cover_button_shows_cover(tmp_path, monkeypatch):
     from local_language_reactor.ui import main_window as main_window_mod
     from local_language_reactor.ui.main_window import MainWindow
 
-    music_dir = tmp_path / "柴田淳" / "ため息"
+    music_dir = tmp_path / "柴田淳" / "专辑" / "[2003] ため息"
     music_dir.mkdir(parents=True)
     wav = music_dir / "01 夢.wav"
     wav.write_bytes(
@@ -725,7 +755,7 @@ def test_gui_download_album_cover_button_shows_cover(tmp_path, monkeypatch):
         )
     )
 
-    monkeypatch.setattr(main_window_mod, "extract_album_art", lambda _path: None)
+    monkeypatch.setattr(main_window_mod, "extract_album_art", lambda _path, *a, **kw: None)
     calls: list[dict] = []
 
     def fake_download(title, artist="", album="", *, dest_dir, preferred_stem="", timeout=12.0):
@@ -740,7 +770,7 @@ def test_gui_download_album_cover_button_shows_cover(tmp_path, monkeypatch):
         )
         image = QImage(96, 96, QImage.Format.Format_RGB32)
         image.fill(QColor(30, 180, 120))
-        out = Path(dest_dir) / "cover.jpg"
+        out = Path(dest_dir) / "ため息.jpg"
         assert image.save(str(out), "JPEG")
         return SimpleNamespace(path=out, source="test")
 
@@ -781,7 +811,7 @@ def test_gui_download_album_cover_button_shows_cover(tmp_path, monkeypatch):
         ]
         assert backdrop.has_cover()
         assert backdrop._btn_download_cover.isHidden()
-        assert (music_dir / "cover.jpg").is_file()
+        assert (music_dir / "ため息.jpg").is_file()
 
         video = tmp_path / "movie.mp4"
         video.write_bytes(b"0")
@@ -804,7 +834,7 @@ def test_gui_music_backdrop_background_click_toggles_play_pause(tmp_path, monkey
 
     song = tmp_path / "song.mp3"
     song.write_bytes(b"0")
-    monkeypatch.setattr(main_window_mod, "extract_album_art", lambda _path: None)
+    monkeypatch.setattr(main_window_mod, "extract_album_art", lambda _path, *a, **kw: None)
     monkeypatch.setattr(main_window_mod, "download_album_cover", lambda *a, **kw: None)
 
     win = MainWindow()
