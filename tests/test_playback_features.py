@@ -1224,10 +1224,13 @@ def test_folder_next_video_button_wraps_and_auto_advances(tmp_path, monkeypatch)
         )
         monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
         assert win._btn_next_video.isEnabled() is False
+        assert win._btn_prev_video.isEnabled() is False
 
         win.open_video_file(ep1)
         assert win._btn_next_video.isEnabled() is True
+        assert win._btn_prev_video.isEnabled() is True
         assert win._btn_next_video.parentWidget() is win._btn_row_widget
+        assert win._btn_prev_video.parentWidget() is win._btn_row_widget
 
         win._btn_next_video.click()
         assert Path(win._video_path) == ep2.resolve()
@@ -1245,6 +1248,41 @@ def test_folder_next_video_button_wraps_and_auto_advances(tmp_path, monkeypatch)
 
         # Stale EOF from a file already left must not skip another video.
         win._on_video_playback_ended(str(ep10.resolve()))
+        assert Path(win._video_path) == ep1.resolve()
+        assert loaded[-1] == str(ep1.resolve())
+    finally:
+        win.close()
+
+
+def test_folder_previous_video_button_wraps_backward(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    _ensure_qt_app()
+
+    folder = tmp_path / "series"
+    folder.mkdir()
+    ep1 = folder / "ep1.mp4"
+    ep2 = folder / "ep2.mp4"
+    ep10 = folder / "ep10.mp4"
+    for media in (ep1, ep2, ep10):
+        media.write_bytes(b"")
+    (folder / "song.mp3").write_bytes(b"")
+
+    win = MainWindow()
+    try:
+        loaded: list[str] = []
+        monkeypatch.setattr(
+            win._video_widget,
+            "load_video",
+            lambda path, start_ms=0, audio_only=False: loaded.append(str(path)),
+        )
+        monkeypatch.setattr(win._video_widget, "get_duration_ms", lambda: 0)
+
+        win.open_video_file(ep1)
+        win._btn_prev_video.click()
+        assert Path(win._video_path) == ep10.resolve()  # wraps first -> last
+        win._btn_prev_video.click()
+        assert Path(win._video_path) == ep2.resolve()  # natural order: ep10 before ep2
+        win._btn_prev_video.click()
         assert Path(win._video_path) == ep1.resolve()
         assert loaded[-1] == str(ep1.resolve())
     finally:
@@ -1271,6 +1309,9 @@ def test_folder_next_video_keeps_audio_playlist_separate(tmp_path, monkeypatch):
         win.open_video_file(song1)
         win._btn_next_video.click()
         assert Path(win._video_path) == song2.resolve()
+        win._btn_prev_video.click()
+        assert Path(win._video_path) == song1.resolve()  # skips movie.mp4
+        win.open_video_file(song2)
         win._on_video_playback_ended(str(song2.resolve()))
         assert Path(win._video_path) == song1.resolve()
     finally:

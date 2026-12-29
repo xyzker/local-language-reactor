@@ -74,6 +74,7 @@ from local_language_reactor.player.controller import (
     find_cue_index_at,
     find_navigation_target,
     find_next_media_file,
+    find_previous_media_file,
 )
 from local_language_reactor.player.engine import MpvVideoWidget
 from local_language_reactor.subtitles.calibrator import align_cue_to_time, clone_cues, shift_cues
@@ -985,6 +986,9 @@ class MainWindow(QMainWindow):
         self._btn_prev_cue = QPushButton("⏮ 上一句 (A)")
         self._btn_rep_cue = QPushButton("↺ 重播 (S)")
         self._btn_next_cue = QPushButton("下一句 (D) ⏭")
+        self._btn_prev_video = QPushButton("⏮ 上一视频")
+        self._btn_prev_video.setToolTip("播放文件夹中的上一个视频（第一个再往前回到最后一个）")
+        self._btn_prev_video.setEnabled(False)
         self._btn_next_video = QPushButton("⏭ 下一视频")
         self._btn_next_video.setToolTip("播放文件夹中的下一个视频（最后一个播完后回到第一个，播放结束会自动继续）")
         self._btn_next_video.setEnabled(False)
@@ -993,6 +997,7 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(self._btn_prev_cue)
         btn_row.addWidget(self._btn_rep_cue)
         btn_row.addWidget(self._btn_next_cue)
+        btn_row.addWidget(self._btn_prev_video)
         btn_row.addWidget(self._btn_next_video)
 
         btn_row.addSpacing(8)
@@ -1374,6 +1379,7 @@ class MainWindow(QMainWindow):
         self._btn_prev_cue.clicked.connect(lambda: self.jump_cue("a"))
         self._btn_rep_cue.clicked.connect(lambda: self.jump_cue("s"))
         self._btn_next_cue.clicked.connect(lambda: self.jump_cue("d"))
+        self._btn_prev_video.clicked.connect(self.play_previous_video)
         self._btn_next_video.clicked.connect(self.play_next_video)
         self._speed_combo.currentIndexChanged.connect(self._on_speed_changed)
         self._vol_slider.valueChanged.connect(self._on_volume_changed)
@@ -1458,6 +1464,15 @@ class MainWindow(QMainWindow):
             # Restore combo selection if user cancelled "<打开本地字幕文件...>"
             self._sidebar.set_tracks(self._tracks, self._current_track_idx)
 
+    def play_previous_video(self) -> None:
+        """Play the previous media file in the current folder, wrapping first back to last."""
+        if self._is_closing or not self._video_path:
+            return
+        prev_path = find_previous_media_file(self._video_path)
+        if prev_path is None:
+            return
+        self.open_video_file(prev_path)
+
     def play_next_video(self) -> None:
         """Play the next media file in the current folder, wrapping last back to first."""
         if self._is_closing or not self._video_path:
@@ -1492,6 +1507,7 @@ class MainWindow(QMainWindow):
         resume_pos_ms = self._compute_resume_position_ms(saved_state)
 
         self._video_path = resolved
+        self._btn_prev_video.setEnabled(True)
         self._btn_next_video.setEnabled(True)
         self.settings.last_open_dir = str(vp.parent)
         recent = [resolved] + [p for p in self.settings.recent_files if p != resolved]

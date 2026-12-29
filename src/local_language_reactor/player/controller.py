@@ -43,8 +43,8 @@ def list_folder_playlist(path: str | Path) -> list[Path]:
     return playlist
 
 
-def find_next_media_file(path: str | Path) -> Path | None:
-    """Return the next media file in the same folder, wrapping from last back to first."""
+def _step_media_file(path: str | Path, step: int) -> Path | None:
+    """Return the sibling media file ``step`` positions away, wrapping around the folder."""
     current = Path(path)
     try:
         current = current.resolve()
@@ -56,9 +56,20 @@ def find_next_media_file(path: str | Path) -> Path | None:
     current_key = os.path.normcase(str(current))
     for idx, entry in enumerate(playlist):
         if os.path.normcase(str(entry)) == current_key:
-            return playlist[(idx + 1) % len(playlist)]
-    # The current file disappeared or is not a supported media file: start from the first.
-    return playlist[0]
+            return playlist[(idx + step) % len(playlist)]
+    # The current file disappeared or is not a supported media file:
+    # forward starts from the first, backward from the last.
+    return playlist[0] if step >= 0 else playlist[-1]
+
+
+def find_next_media_file(path: str | Path) -> Path | None:
+    """Return the next media file in the same folder, wrapping from last back to first."""
+    return _step_media_file(path, 1)
+
+
+def find_previous_media_file(path: str | Path) -> Path | None:
+    """Return the previous media file in the same folder, wrapping from first back to last."""
+    return _step_media_file(path, -1)
 
 
 def find_cue_index_at(cues: list[SubtitleCue], start_times: list[int], time_ms: int) -> int:
