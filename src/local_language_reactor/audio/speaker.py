@@ -13,7 +13,7 @@ import httpx
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
-from local_language_reactor.dictionary.japanese import is_japanese_text
+from local_language_reactor.dictionary.japanese import kana_pronunciation, is_japanese_text
 
 try:
     from PySide6.QtTextToSpeech import QTextToSpeech
@@ -105,20 +105,34 @@ class PronunciationPlayer(QObject):
         seq = self._play_seq
         rate = min(1.5, max(0.6, float(rate)))
 
+        is_ja = is_japanese_text(clean)
+        spoken = clean
+        if is_ja:
+            kana = kana_pronunciation(clean)
+            if kana:
+                spoken = kana
+
         if engine == "tts":
-            self._speak_tts(clean, accent, rate)
+            self._speak_tts(spoken, accent, rate)
             return
 
-        self._current_tts_fallback = (seq, clean, accent, rate)
+        self._current_tts_fallback = (seq, spoken, accent, rate)
 
-        is_ja = is_japanese_text(clean)
         urls: list[str] = []
         if audio_url:
             urls.append(audio_url)
         if is_ja:
-            ja_url = f"https://dict.youdao.com/dictvoice?audio={quote(clean)}&le=jap"
+            ja_url = f"https://dict.youdao.com/dictvoice?audio={quote(spoken)}&le=jap"
             if ja_url not in urls:
                 urls.append(ja_url)
+            # Youdao only serves dictionary headwords; use Google TTS for phrases/sentences.
+            for host in ("translate.google.com", "translate.googleapis.com"):
+                google_url = (
+                    f"https://{host}/translate_tts?ie=UTF-8&client=tw-ob&tl=ja"
+                    f"&q={quote(spoken)}"
+                )
+                if google_url not in urls:
+                    urls.append(google_url)
         else:
             voice_type = 1 if accent == "uk" else 2
             youdao_url = f"https://dict.youdao.com/dictvoice?audio={quote(clean)}&type={voice_type}"
@@ -127,7 +141,7 @@ class PronunciationPlayer(QObject):
 
         thread = threading.Thread(
             target=self._download_and_play,
-            args=(seq, clean, urls, accent, rate),
+            args=(seq, spoken, urls, accent, rate),
             daemon=True,
         )
         thread.start()
@@ -193,11 +207,8 @@ class PronunciationPlayer(QObject):
                     self._tts.setRate(max(-0.8, min(0.8, (rate - 1.0) * 0.9)))
                     self._tts.say(text)
                     return
-                if not is_ja:
-                    # Qt rate range is [-1.0, 1.0]
-                    self._tts.setRate(max(-0.8, min(0.8, (rate - 1.0) * 0.9)))
-                    self._tts.say(text)
-                    return
+                # Never say Japanese/English text with an unrelated default voice
+                # (e.g. a Chinese system voice); fall back to Windows SAPI below.
             except Exception:
                 pass
 
@@ -213,12 +224,14 @@ class PronunciationPlayer(QObject):
     def _speak_windows_sapi(text: str, rate: float, lang: str = "en") -> None:
         safe = text.replace("'", " ")
         sapi_rate = max(-5, min(5, round((rate - 1.0) * 5)))
-        select_voice = ""
-        if lang == "ja":
-            select_voice = (
-                "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ja*' } "
-                "| Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
-            )
+        target = "ja" if lang == "ja" else "en"
+        select_voice = (
+            "$v = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like '"
+            + target
+            + "*' } | Select-Object -First 1; "
+            "if (-not $v) { exit 0 }; "
+            "$s.SelectVoice($v.VoiceInfo.Name); "
+        )
         ps = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "

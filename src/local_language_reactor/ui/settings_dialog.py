@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.config import FONT_PRESETS, AppSettings
+from local_language_reactor.dictionary.romaji import format_reading_with_romaji
 from local_language_reactor.subtitles.ai_optimizer import (
     DEFAULT_OPENCODE_GO_MODEL,
     OPENCODE_GO_BASE_URL,
@@ -512,7 +513,8 @@ class SettingsVocabDialog(QDialog):
             self._vocab_table.insertRow(row)
             w = str(it.get("word", ""))
             self._vocab_table.setItem(row, 0, QTableWidgetItem(w))
-            self._vocab_table.setItem(row, 1, QTableWidgetItem(str(it.get("phonetic", ""))))
+            phonetic = format_reading_with_romaji(str(it.get("phonetic", "")), w)
+            self._vocab_table.setItem(row, 1, QTableWidgetItem(phonetic))
             self._vocab_table.setItem(row, 2, QTableWidgetItem(str(it.get("chineseSummary", ""))))
             self._vocab_table.setItem(row, 3, QTableWidgetItem(str(it.get("context", ""))))
 
@@ -549,10 +551,11 @@ class SettingsVocabDialog(QDialog):
             writer = csv.writer(f)
             writer.writerow(["Word", "Phonetic", "Chinese", "Context"])
             for it in items:
+                word = str(it.get("word", ""))
                 writer.writerow(
                     [
-                        it.get("word", ""),
-                        it.get("phonetic", ""),
+                        word,
+                        format_reading_with_romaji(str(it.get("phonetic", "")), word),
                         it.get("chineseSummary", ""),
                         it.get("context", ""),
                     ]

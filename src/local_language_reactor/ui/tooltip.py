@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.dictionary.japanese import is_japanese_text
+from local_language_reactor.dictionary.romaji import format_reading_with_romaji
 from local_language_reactor.dictionary.service import WordEntry
 from local_language_reactor.dictionary.tokenizer import count_phrase_words
 from local_language_reactor.ui import enable_mouse_tracking
@@ -510,6 +511,8 @@ class DictionaryTooltip(QFrame):
             ipa_txt = "查询短语释义中..." if loading else "朗读短语"
         elif entry and (entry.reading or entry.phonetic):
             reading_text = entry.reading or entry.phonetic
+            if is_ja:
+                reading_text = format_reading_with_romaji(reading_text, entry.word or self._word)
             ipa_txt = reading_text
         else:
             ipa_txt = ("查询读音中..." if is_ja else "查询音标中...") if loading else "点击朗读"

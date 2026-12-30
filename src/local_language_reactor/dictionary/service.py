@@ -19,6 +19,7 @@ from local_language_reactor.dictionary.lemmatizer import CONTRACTION_MAP, get_wo
 from local_language_reactor.dictionary.mini_dict import load_mini_dict
 
 CACHE_VERSION = 3
+JA_CACHE_REVISION = 2
 MAX_EXAMPLES = 4
 FETCH_TIMEOUT = 3.5
 PHRASE_CACHE_PREFIX = "phrase:"
@@ -115,7 +116,7 @@ class WordEntry:
     reading: str = ""
 
     def to_cache_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "v": CACHE_VERSION,
             "word": self.word,
             "lemma": self.lemma,
@@ -137,6 +138,9 @@ class WordEntry:
             "reading": self.reading,
             "cachedAt": int(time.time() * 1000),
         }
+        if self.lang == "ja":
+            data["jaRev"] = JA_CACHE_REVISION
+        return data
 
     @classmethod
     def from_cache_dict(cls, data: dict[str, Any], accent: str = "us") -> WordEntry:
@@ -812,33 +816,68 @@ class DictionaryService:
             "examples": [],
         }
 
+    @staticmethod
+    def _finalize_ja_entry(entry: WordEntry) -> WordEntry:
+        """Fill missing kana readings and pick a speakable Youdao headword for Japanese entries."""
+        if entry.lang != "ja" or entry.is_phrase:
+            return entry
+        had_reading = bool(entry.reading)
+        if not had_reading:
+            if ja.is_kana_only(entry.word):
+                reading = entry.word
+            else:
+                reading = ja.kana_reading(entry.lemma or entry.word)
+            if reading:
+                entry.reading = reading
+                if not entry.phonetic:
+                    entry.phonetic = reading
+                if not entry.phonetic_us:
+                    entry.phonetic_us = reading
+                if not entry.phonetic_uk:
+                    entry.phonetic_uk = reading
+        if entry.word in ("は", "へ", "を"):
+            spoken = ja.kana_pronunciation(entry.word) or entry.word
+        elif not had_reading or not entry.audio_url:
+            spoken = entry.lemma or entry.word or entry.reading
+        else:
+            spoken = ""
+        if spoken:
+            audio_url = build_youdao_ja_voice_url(spoken)
+            entry.audio_url = audio_url
+            entry.audio_us = audio_url
+            entry.audio_uk = audio_url
+        return entry
+
     def lookup_japanese_word(self, raw_word: str, accent: str = "us") -> WordEntry | None:
         word = ja.normalize_phrase(raw_word)
         if not word or len(word) > MAX_PHRASE_CHARS:
             return None
 
         cache_key = f"{JA_WORD_CACHE_PREFIX}{word}"
-        if cache_key in self._mem_cache:
-            return WordEntry.from_cache_dict(self._mem_cache[cache_key], accent)
+        cached_mem = self._mem_cache.get(cache_key)
+        if isinstance(cached_mem, dict) and cached_mem.get("jaRev") == JA_CACHE_REVISION:
+            return self._finalize_ja_entry(WordEntry.from_cache_dict(cached_mem, accent))
         persisted = self._persisted_cache.get(cache_key)
-        if isinstance(persisted, dict) and persisted.get("v") == CACHE_VERSION and persisted.get("chineseSummary"):
+        if (
+            isinstance(persisted, dict)
+            and persisted.get("v") == CACHE_VERSION
+            and persisted.get("jaRev") == JA_CACHE_REVISION
+            and persisted.get("chineseSummary")
+        ):
             self._mem_cache[cache_key] = persisted
-            return WordEntry.from_cache_dict(persisted, accent)
+            return self._finalize_ja_entry(WordEntry.from_cache_dict(persisted, accent))
 
         glossary = ja.lookup_glossary(word)
         if glossary:
             groups = [MeaningGroup(pos=str(glossary["pos"]), meanings=list(glossary["meanings"]))]
-            audio_url = build_youdao_ja_voice_url(word)
             entry = WordEntry(
                 word=word,
                 lang="ja",
-                audio_url=audio_url,
-                audio_us=audio_url,
-                audio_uk=audio_url,
                 chinese_meanings=groups,
                 chinese_summary=f"{glossary['pos']} {'；'.join(glossary['meanings'])}",
                 source="ja-grammar",
             )
+            self._finalize_ja_entry(entry)
             cache_dict = entry.to_cache_dict()
             self._mem_cache[cache_key] = cache_dict
             self._persisted_cache[cache_key] = cache_dict
@@ -866,35 +905,28 @@ class DictionaryService:
                 suggest_res = suggest_future.result()
                 candidate_results = [fut.result() for fut in candidate_futures]
 
-            hits: list[tuple[int, dict[str, Any]]] = []
-            for idx, res in enumerate(candidate_results):
-                if (
-                    res
-                    and res.get("chinese_meanings")
-                    and res.get("origin_matched") is not False
-                    and len(candidates[idx]) > 1
-                ):
-                    hits.append((idx, res))
-            hits.sort(key=lambda pair: len(candidates[pair[0]]))
-            if hits:
-                idx, hit = hits[0]
-                lemma = candidates[idx]
-                chinese_meanings = list(hit["chinese_meanings"])
-                reading = str(hit.get("reading") or reading)
-                if not examples:
-                    examples = list(hit.get("examples") or [])
+            chosen_idx = -1
+            chosen_res: dict[str, Any] | None = None
+            for idx, cand in enumerate(candidates):
+                if len(cand) <= 1:
+                    continue
+                res = candidate_results[idx]
+                if res and res.get("chinese_meanings") and res.get("origin_matched") is not False:
+                    chosen_idx, chosen_res = idx, res
+                    break
+                # Youdao's jc entry often fails for inflected forms while its suggest
+                # index has the correct headword (e.g. 聞こえる rather than 聞こう).
+                sres = self._fetch_youdao_suggest(cand)
+                if sres and sres.get("chinese_meanings"):
+                    chosen_idx, chosen_res = idx, sres
+                    break
 
-            if not chinese_meanings and candidates:
-                pool_candidates = [c for c in candidates if len(c) > 1][:3]
-                if pool_candidates:
-                    with ThreadPoolExecutor(max_workers=len(pool_candidates)) as pool:
-                        suggest_results = list(pool.map(self._fetch_youdao_suggest, pool_candidates))
-                    for cand, res in zip(pool_candidates, suggest_results):
-                        if res and res.get("chinese_meanings"):
-                            lemma = cand
-                            chinese_meanings = list(res["chinese_meanings"])
-                            reading = str(res.get("reading") or reading)
-                            break
+            if chosen_res is not None:
+                lemma = candidates[chosen_idx]
+                chinese_meanings = list(chosen_res["chinese_meanings"])
+                reading = str(chosen_res.get("reading") or reading)
+                if not examples:
+                    examples = list(chosen_res.get("examples") or [])
 
             if not chinese_meanings and suggest_res and suggest_res.get("chinese_meanings"):
                 chinese_meanings = list(suggest_res["chinese_meanings"])
@@ -933,6 +965,7 @@ class DictionaryService:
             lang="ja",
             reading=reading,
         )
+        self._finalize_ja_entry(entry)
         cache_dict = entry.to_cache_dict()
         self._mem_cache[cache_key] = cache_dict
         self._persisted_cache[cache_key] = cache_dict

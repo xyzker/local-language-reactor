@@ -9,7 +9,13 @@ import pytest
 
 from local_language_reactor.config import AppSettings, LocalStore
 from local_language_reactor.dictionary import japanese as ja
+from local_language_reactor.dictionary.romaji import (
+    format_reading_with_romaji,
+    kana_to_romaji,
+)
 from local_language_reactor.dictionary.service import (
+    CACHE_VERSION,
+    JA_CACHE_REVISION,
     DictionaryService,
     ExampleSentence,
     MeaningGroup,
@@ -62,6 +68,91 @@ def test_japanese_helpers_and_segmentation():
     assert ja.has_kanji("食べる")
     assert ja.is_kana_only("たべる")
     assert ja.to_hiragana("タベル") == "たべる"
+
+
+def test_japanese_reading_romaji_display():
+    assert kana_to_romaji("たべる") == "taberu"
+    assert kana_to_romaji("いく") == "iku"
+    assert kana_to_romaji("がっこう") == "gakkou"
+    assert kana_to_romaji("まっちゃ") == "matcha"
+    assert kana_to_romaji("コーヒー") == "koohii"
+    assert kana_to_romaji("しんよう") == "shin'you"
+    assert kana_to_romaji("ふぁいる") == "fairu"
+    assert kana_to_romaji("ヴァイオリン") == "vaiorin"
+
+    assert format_reading_with_romaji("たべる", "食べる") == "たべる (taberu)"
+    assert format_reading_with_romaji("は", "は") == "は (wa)"
+    assert format_reading_with_romaji("は", "葉") == "は (ha)"
+    assert format_reading_with_romaji("こんにちは", "こんにちは") == "こんにちは (konnichiwa)"
+    assert format_reading_with_romaji("/həˈloʊ/", "hello") == "/həˈloʊ/"
+
+    assert ja.kana_reading("投げ捨てる") == "なげすてる"
+    assert ja.kana_reading("こんにちは") == "こんにちは"
+    assert ja.kana_pronunciation("は") == "わ"
+    assert ja.kana_pronunciation("へ") == "え"
+    assert ja.kana_pronunciation("を") == "お"
+    assert ja.kana_pronunciation("こんにちは") == "こんにちわ"
+
+
+def test_speaker_uses_japanese_spoken_kana_and_never_default_chinese_voice(tmp_path, monkeypatch):
+    _make_app()
+    from local_language_reactor.audio.speaker import PronunciationPlayer
+
+    spk = PronunciationPlayer(tmp_path)
+    tts_texts: list[str] = []
+    monkeypatch.setattr(spk, "_speak_tts", lambda text, accent, rate: tts_texts.append(text))
+    spk.pronounce("は", engine="tts")
+    assert tts_texts == ["わ"]
+
+    captured: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        spk,
+        "_download_and_play",
+        lambda _seq, text, urls, _accent, _rate: captured.append((text, urls)),
+    )
+    spk.pronounce("投げ捨てたなら")
+    deadline = time.time() + 2
+    while not captured and time.time() < deadline:
+        time.sleep(0.01)
+    spk.stop()
+    assert captured
+    assert captured[0][0] == "なげすてたなら"
+    assert any("translate.google.com/translate_tts" in url and "tl=ja" in url for url in captured[0][1])
+
+    class _Locale:
+        @staticmethod
+        def name() -> str:
+            return "zh_CN"
+
+    class _Voice:
+        @staticmethod
+        def locale() -> _Locale:
+            return _Locale()
+
+    class _FakeTts:
+        def __init__(self) -> None:
+            self.said: list[str] = []
+
+        @staticmethod
+        def availableVoices() -> list[_Voice]:
+            return [_Voice()]
+
+        @staticmethod
+        def setVoice(_voice: _Voice) -> None:
+            pass
+
+        @staticmethod
+        def setRate(_rate: float) -> None:
+            pass
+
+        def say(self, text: str) -> None:
+            self.said.append(text)
+
+    fake_tts = _FakeTts()
+    spk._tts = fake_tts
+    monkeypatch.setattr(PronunciationPlayer, "_speak_windows_sapi", staticmethod(lambda *_a, **_k: None))
+    spk._speak_tts("は", "us", 1.0)
+    assert fake_tts.said == []
 
 
 def test_japanese_tokenizer_and_saved_phrases():
@@ -145,6 +236,8 @@ def test_japanese_dictionary_glossary_and_cache(tmp_path, monkeypatch):
     assert particle is not None
     assert particle.lang == "ja"
     assert particle.source == "ja-grammar"
+    assert particle.reading == "は"
+    assert parse_qs(urlparse(particle.audio_url).query).get("audio") == ["わ"]
     assert "主题" in particle.chinese_summary
     assert called == []
 
@@ -191,6 +284,103 @@ def test_japanese_dictionary_uses_suggest_for_missing_headword(tmp_path, monkeyp
     assert entry.lemma == "行く"
     assert entry.reading == "いく"
     assert "去" in entry.chinese_summary
+
+
+def test_japanese_cached_entry_gets_missing_reading_and_speakable_audio(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    # Simulate an old cached particle (no reading, audio canonically pointed at は).
+    svc._persisted_cache["ja:は"] = {
+        "v": CACHE_VERSION,
+        "jaRev": JA_CACHE_REVISION,
+        "word": "は",
+        "lang": "ja",
+        "reading": "",
+        "audioUs": build_youdao_ja_voice_url("は"),
+        "audioUk": build_youdao_ja_voice_url("は"),
+        "chineseMeanings": [{"pos": "助词", "meanings": ["提示主题"]}],
+        "chineseSummary": "助词 提示主题",
+    }
+    cached_particle = svc.lookup_word("は")
+    assert cached_particle is not None
+    assert cached_particle.reading == "は"
+    assert parse_qs(urlparse(cached_particle.audio_url).query).get("audio") == ["わ"]
+
+    # Simulate an old cached inflected verb with an empty reading and broken audio URL.
+    svc._mem_cache["ja:投げ捨てたなら"] = {
+        "v": CACHE_VERSION,
+        "jaRev": JA_CACHE_REVISION,
+        "word": "投げ捨てたなら",
+        "lemma": "投げ捨てる",
+        "lang": "ja",
+        "reading": "",
+        "audioUs": build_youdao_ja_voice_url("投げ捨てたなら"),
+        "audioUk": build_youdao_ja_voice_url("投げ捨てたなら"),
+        "chineseMeanings": [{"pos": "他下一", "meanings": ["扔掉"]}],
+        "chineseSummary": "他下一 扔掉",
+    }
+    cached_verb = svc.lookup_word("投げ捨てたなら")
+    assert cached_verb is not None
+    assert cached_verb.reading == "なげすてる"
+    assert format_reading_with_romaji(cached_verb.reading, cached_verb.word) == "なげすてる (nagesuteru)"
+    assert parse_qs(urlparse(cached_verb.audio_url).query).get("audio") == ["投げ捨てる"]
+
+
+def test_japanese_old_cache_and_candidate_order_pick_correct_headword(tmp_path, monkeypatch):
+    svc = DictionaryService(LocalStore(data_dir=tmp_path))
+
+    # Screenshot regression: stale cache had lemma 聞こう / reading きく for 聞こえない.
+    svc._persisted_cache["ja:聞こえない"] = {
+        "v": CACHE_VERSION,
+        "word": "聞こえない",
+        "lemma": "聞こう",
+        "lang": "ja",
+        "reading": "きく",
+        "phoneticUs": "きく",
+        "phoneticUk": "きく",
+        "audioUs": build_youdao_ja_voice_url("きく"),
+        "audioUk": build_youdao_ja_voice_url("きく"),
+        "chineseMeanings": [{"pos": "", "meanings": ["有效，起作用"]}],
+        "chineseSummary": "有效，起作用",
+    }
+
+    def fake_fetch(url: str):
+        if "jsonapi" in url and "le=jap" in url:
+            q = parse_qs(urlparse(url).query).get("q", [""])[0]
+            if q == "聞こえない":
+                return {"blng_sents_part": {"sentence-pair": []}}
+            if q == "聞こう":
+                return {
+                    "jc": {
+                        "word": [
+                            {
+                                "origin": "聞こう",
+                                "return-phrase": {"l": {"i": "き・く"}},
+                                "trs": [{"pos": "", "tr": [{"l": {"i": ["有效，起作用"]}}]}],
+                            }
+                        ]
+                    }
+                }
+        if "suggest" in url:
+            q = parse_qs(urlparse(url).query).get("q", [""])[0]
+            if q == "聞こえる":
+                return {
+                    "data": {
+                        "entries": [
+                            {"entry": "聞こえる", "show": "聞こえる | きこえる", "explain": "【自动词・一段】听得见，听得到"}
+                        ]
+                    }
+                }
+        return None
+
+    monkeypatch.setattr(svc, "_fetch_json", fake_fetch)
+    entry = svc.lookup_word("聞こえない")
+    assert entry is not None
+    assert entry.lemma == "聞こえる"
+    assert entry.reading == "きこえる"
+    assert "听得见" in entry.chinese_summary
+    assert format_reading_with_romaji(entry.reading, entry.word) == "きこえる (kikoeru)"
+    assert svc._persisted_cache["ja:聞こえない"].get("jaRev") == JA_CACHE_REVISION
 
 
 def test_japanese_phrase_lookup(tmp_path, monkeypatch):
@@ -748,6 +938,42 @@ def test_gui_japanese_subtitles_overlay_tooltip_and_settings(tmp_path, monkeypat
         assert win._tooltip.current_entry().lang == "ja"
         assert "主题" in win._tooltip.current_entry().chinese_summary
         assert win._tooltip._speak_btn.text().startswith("🔊 日")
+
+        # Japanese readings display romaji next to the kana in the dictionary card.
+        from local_language_reactor.ui.tooltip import DictionaryTooltip
+
+        tip = DictionaryTooltip()
+        tip.set_entry(
+            WordEntry(
+                word="食べる",
+                lang="ja",
+                reading="たべる",
+                phonetic="たべる",
+                chinese_meanings=[MeaningGroup("動詞", ["吃"])],
+                chinese_summary="動詞 吃",
+                source="ja",
+            ),
+            "食べる",
+            "us",
+            False,
+        )
+        assert tip._speak_btn.text() == "🔊 日  たべる (taberu)"
+        tip.deleteLater()
+
+        # Vocabulary book shows the same kana + romaji pronunciation.
+        win.vocab_list = [
+            {
+                "word": "食べる",
+                "phonetic": "たべる",
+                "chineseSummary": "動詞 吃",
+                "context": "",
+            }
+        ]
+        win.open_settings_dialog(1)
+        assert win._settings_dialog is not None
+        win._settings_dialog.refresh_vocab()
+        assert win._settings_dialog._vocab_table.item(0, 1).text() == "たべる (taberu)"
+        win._settings_dialog.close()
 
         # Learning language setting exists and toggling it updates the window.
         win.open_settings_dialog(0)

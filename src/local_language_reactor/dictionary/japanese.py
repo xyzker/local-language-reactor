@@ -194,6 +194,54 @@ def raw_segments(text: str) -> list[JaSegment]:
     return out or _scan_segments(s)
 
 
+def _feature_reading(text: str, fields: tuple[str, ...]) -> str:
+    """Join the requested UniDic feature (kana/pron) for every token in `text`."""
+    s = str(text or "")
+    if not s:
+        return ""
+    tagger = _get_tagger()
+    if tagger is None:
+        if is_kana_only(s):
+            return to_hiragana(s)
+        return ""
+    out: list[str] = []
+    try:
+        with _tagger_lock:
+            raw_tokens = list(tagger(s))
+    except Exception:
+        return ""
+    for tok in raw_tokens:
+        surface = str(getattr(tok, "surface", "") or "")
+        feature = getattr(tok, "feature", None)
+        value = ""
+        for field in fields:
+            candidate = str(getattr(feature, field, "") or "").strip()
+            if candidate and candidate != "*":
+                value = candidate
+                break
+        out.append(value or surface)
+    return to_hiragana("".join(out))
+
+
+def kana_reading(text: str) -> str:
+    """Return the orthographic kana reading for Japanese text (e.g. 投げ捨てる -> なげすてる)."""
+    return _feature_reading(text, ("kana", "lForm", "pron"))
+
+
+def kana_pronunciation(text: str) -> str:
+    """Return the spoken kana pronunciation (particles: は -> わ, へ -> え, を -> お)."""
+    s = str(text or "").strip()
+    if s in ("は", "へ", "を"):
+        plain = {"は": "わ", "へ": "え", "を": "お"}[s]
+    else:
+        plain = ""
+    tagger = _get_tagger()
+    if tagger is None:
+        return plain or (to_hiragana(s) if is_kana_only(s) else "")
+    result = _feature_reading(s, ("pron", "kana", "lForm"))
+    return result or plain
+
+
 ABSORB_MAX_CHARS = 8
 ABSORB_MAX_PARTS = 6
 TRAILING_PARTICLES = {
@@ -578,6 +626,8 @@ __all__ = [
     "is_hiragana_only",
     "is_japanese_text",
     "is_kana_only",
+    "kana_pronunciation",
+    "kana_reading",
     "lookup_glossary",
     "normalize_lang",
     "normalize_lookup_word",
