@@ -9,12 +9,14 @@ from typing import Callable
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -31,6 +34,12 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.config import FONT_PRESETS, AppSettings
+from local_language_reactor.subtitles.ai_optimizer import (
+    DEFAULT_OPENCODE_GO_MODEL,
+    OPENCODE_GO_BASE_URL,
+    OPENCODE_GO_MODEL_CHOICES,
+    OPENCODE_GO_PROVIDER,
+)
 
 
 class SettingsVocabDialog(QDialog):
@@ -53,6 +62,7 @@ class SettingsVocabDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("设置与生词本 · Local Language Reactor")
         self.resize(720, 600)
+        self._fit_done = False
         self._settings = settings
         self._get_vocab = get_vocab
         self._probe_translations = probe_translations
@@ -66,16 +76,54 @@ class SettingsVocabDialog(QDialog):
         self._tabs.addTab(self._build_settings_tab(), "⚙ 学习与字幕设置")
         self._tabs.addTab(self._build_vocab_tab(), "★ 生词本管理")
         self._tabs.addTab(self._build_shortcuts_tab(), "⌨ 快捷键说明")
-        self._tabs.setCurrentIndex(max(0, min(2, initial_tab)))
+        self._tabs.addTab(self._build_ai_tab(), "🤖 AI 字幕优化")
+        self._tabs.setCurrentIndex(max(0, min(self._tabs.count() - 1, initial_tab)))
         root.addWidget(self._tabs)
 
         self._load_settings_into_ui()
         self._loading = False
         self.refresh_vocab()
 
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        super().showEvent(event)
+        if not self._fit_done:
+            self._fit_done = True
+            self._fit_and_center_on_screen()
+
+    def _fit_and_center_on_screen(self) -> None:
+        """Keep the whole dialog (including its bottom edge) inside the available screen area."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        margin = 16
+        max_w = max(360, avail.width() - margin * 2)
+        max_h = max(280, avail.height() - margin * 2)
+        min_hint = self.minimumSizeHint()
+        w = min(max(self.width(), min_hint.width()), max_w)
+        h = min(max(self.height(), min_hint.height()), max_h)
+        self.resize(w, h)
+
+        parent = self.parentWidget()
+        ref = parent.frameGeometry() if parent is not None and parent.isVisible() else avail
+        x = max(avail.left(), min(ref.center().x() - w // 2, avail.right() - w + 1))
+        y = max(avail.top(), min(ref.center().y() - h // 2, avail.bottom() - h + 1))
+        self.move(x, y)
+
+    def _wrap_scrollable(self, content: QWidget) -> QScrollArea:
+        """Wrap tall tab content in a scroll area so the dialog never exceeds the screen height."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.setWidget(content)
+        return scroll
+
     def _build_settings_tab(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
+        content = QWidget()
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(10)
 
@@ -181,6 +229,18 @@ class SettingsVocabDialog(QDialog):
         f3.addRow("SubDL Key：", self._edit_subdl_key)
         lay.addWidget(g3)
 
+        ai_status_row = QHBoxLayout()
+        self._lbl_ai_settings_status = QLabel()
+        self._lbl_ai_settings_status.setWordWrap(True)
+        self._lbl_ai_settings_status.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        btn_open_ai_settings = QPushButton("打开 AI 字幕优化设置")
+        btn_open_ai_settings.clicked.connect(
+            lambda: self._tabs.setCurrentIndex(self._tabs.indexOf(self._ai_tab))
+        )
+        ai_status_row.addWidget(self._lbl_ai_settings_status, 1)
+        ai_status_row.addWidget(btn_open_ai_settings)
+        lay.addLayout(ai_status_row)
+
         for w in (
             self._chk_enabled,
             self._chk_auto_pron,
@@ -198,6 +258,71 @@ class SettingsVocabDialog(QDialog):
             e.editingFinished.connect(self._emit_settings)
 
         lay.addStretch(1)
+        tab = self._wrap_scrollable(content)
+        self._settings_tab = tab
+        return tab
+
+    def _build_ai_tab(self) -> QWidget:
+        content = QWidget()
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "Whisper 生成初版字幕后，可自动请求 OpenCode Go 的 deepseek-v4.1-flash 模型，"
+            "根据视频标题、媒体信息（歌手/专辑）以及字幕前后文上下文校正错词、同音字、"
+            "专有名词、标点与断句。请求只发送标题、媒体信息与字幕文本，不发送音频或视频文件；"
+            "AI 请求失败时自动保留 Whisper 初版字幕。"
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        lay.addWidget(intro)
+
+        group = QGroupBox("OpenCode Go API 设置")
+        form = QFormLayout(group)
+        form.setSpacing(8)
+
+        self._chk_ai_optimize = QCheckBox("Whisper 生成初版字幕后，自动请求大模型优化字幕")
+        self._combo_ai_provider = QComboBox()
+        self._combo_ai_provider.addItem("OpenCode Go", OPENCODE_GO_PROVIDER)
+        self._edit_ai_key = QLineEdit()
+        self._edit_ai_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self._edit_ai_key.setPlaceholderText("粘贴 OpenCode Go API Key（在 opencode.ai/auth 获取）")
+        self._combo_ai_model = QComboBox()
+        self._combo_ai_model.setEditable(True)
+        for model_name in OPENCODE_GO_MODEL_CHOICES:
+            self._combo_ai_model.addItem(model_name)
+
+        endpoint = QLabel(f"{OPENCODE_GO_BASE_URL}/chat/completions")
+        endpoint.setWordWrap(True)
+        endpoint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        endpoint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+
+        form.addRow("启用：", self._chk_ai_optimize)
+        form.addRow("API 服务：", self._combo_ai_provider)
+        form.addRow("API Key：", self._edit_ai_key)
+        form.addRow("模型：", self._combo_ai_model)
+        form.addRow("请求地址：", endpoint)
+        lay.addWidget(group)
+
+        note = QLabel(
+            "说明：请求头会携带 Authorization: Bearer <API Key>、User-Agent 与 OpenCode Go "
+            "要求的 x-opencode-session（同一轮优化复用同一会话 ID）。模型列表可能随订阅变化，"
+            "可手动输入模型名；默认 deepseek-v4.1-flash。"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #64748b; font-size: 11px;")
+        lay.addWidget(note)
+        lay.addStretch(1)
+
+        self._chk_ai_optimize.toggled.connect(self._emit_settings)
+        self._combo_ai_provider.currentIndexChanged.connect(self._emit_settings)
+        self._edit_ai_key.editingFinished.connect(self._emit_settings)
+        self._combo_ai_model.currentIndexChanged.connect(self._emit_settings)
+        if self._combo_ai_model.lineEdit() is not None:
+            self._combo_ai_model.lineEdit().editingFinished.connect(self._emit_settings)
+        tab = self._wrap_scrollable(content)
+        self._ai_tab = tab
         return tab
 
     def _load_settings_into_ui(self) -> None:
@@ -219,6 +344,19 @@ class SettingsVocabDialog(QDialog):
         self._edit_os_key.setText(s.opensubtitles_api_key)
         self._edit_assrt_token.setText(s.assrt_token)
         self._edit_subdl_key.setText(s.subdl_api_key)
+        self._chk_ai_optimize.setChecked(bool(s.ai_optimize_enabled))
+        self._set_combo_data(
+            self._combo_ai_provider, s.ai_optimize_provider or OPENCODE_GO_PROVIDER
+        )
+        self._edit_ai_key.setText(s.ai_optimize_api_key or "")
+        ai_model = (s.ai_optimize_model or DEFAULT_OPENCODE_GO_MODEL).strip()
+        ai_model = ai_model or DEFAULT_OPENCODE_GO_MODEL
+        idx = self._combo_ai_model.findText(ai_model)
+        if idx >= 0:
+            self._combo_ai_model.setCurrentIndex(idx)
+        else:
+            self._combo_ai_model.setEditText(ai_model)
+        self._refresh_ai_settings_status()
 
     # -------------------- Translation provider probe --------------------
     def _start_probe(self) -> None:
@@ -290,7 +428,34 @@ class SettingsVocabDialog(QDialog):
         s.opensubtitles_api_key = self._edit_os_key.text().strip()
         s.assrt_token = self._edit_assrt_token.text().strip()
         s.subdl_api_key = self._edit_subdl_key.text().strip()
+        s.ai_optimize_enabled = self._chk_ai_optimize.isChecked()
+        provider = str(self._combo_ai_provider.currentData() or OPENCODE_GO_PROVIDER).strip().lower()
+        s.ai_optimize_provider = provider if provider == OPENCODE_GO_PROVIDER else OPENCODE_GO_PROVIDER
+        s.ai_optimize_api_key = self._edit_ai_key.text().strip()
+        s.ai_optimize_model = (
+            self._combo_ai_model.currentText().strip() or DEFAULT_OPENCODE_GO_MODEL
+        )
+        self._refresh_ai_settings_status()
         self.settings_changed.emit(s)
+
+    def _refresh_ai_settings_status(self) -> None:
+        label = getattr(self, "_lbl_ai_settings_status", None)
+        if label is None:
+            return
+        enabled = self._chk_ai_optimize.isChecked()
+        has_key = bool(self._edit_ai_key.text().strip())
+        model = (self._combo_ai_model.currentText().strip() or DEFAULT_OPENCODE_GO_MODEL)
+        if not enabled:
+            label.setText("AI 字幕优化已关闭：Whisper 仅保存并加载初版字幕。")
+        elif not has_key:
+            label.setText("AI 字幕优化已开启，但尚未填写 OpenCode Go API Key（生成时会跳过 AI 优化）。")
+            label.setStyleSheet("color: #fbbf24; font-size: 11.5px;")
+            return
+        else:
+            label.setText(f"AI 字幕优化已开启：OpenCode Go · {model}。")
+            label.setStyleSheet("color: #4ade80; font-size: 11.5px;")
+            return
+        label.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
 
     # -------------------- Tab 2: Vocabulary --------------------
     def _build_vocab_tab(self) -> QWidget:
@@ -396,8 +561,8 @@ class SettingsVocabDialog(QDialog):
 
     # -------------------- Tab 3: Shortcuts --------------------
     def _build_shortcuts_tab(self) -> QWidget:
-        tab = QWidget()
-        lay = QVBoxLayout(tab)
+        content = QWidget()
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(12, 12, 12, 12)
 
         table = QTableWidget(0, 2)
@@ -430,4 +595,4 @@ class SettingsVocabDialog(QDialog):
             table.setItem(r, 1, QTableWidgetItem(desc))
 
         lay.addWidget(table)
-        return tab
+        return self._wrap_scrollable(content)

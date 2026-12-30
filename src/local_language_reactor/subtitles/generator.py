@@ -15,10 +15,15 @@ import sys
 import sysconfig
 import threading
 from difflib import SequenceMatcher
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from local_language_reactor.subtitles.ai_optimizer import (
+    AiOptimizationConfig,
+    AiSubtitleOptimizationCancelled,
+    optimize_subtitles,
+)
 from local_language_reactor.subtitles.models import SubtitleCue
 from local_language_reactor.subtitles.parser import clamp_long_cue_durations, save_subtitle_file
 
@@ -119,6 +124,13 @@ class GenerationResult:
     model: str = DEFAULT_WHISPER_MODEL
     device: str = DEFAULT_WHISPER_DEVICE
     output_path: Path | None = None
+    # Result of the optional LLM optimization pass after the initial Whisper pass.
+    ai_optimized: bool = False
+    ai_changed_count: int = 0
+    ai_rechecked_count: int = 0
+    ai_error: str = ""
+    # Kept so the post-LLM re-recognition pass can reuse the loaded Whisper model.
+    _whisper_model: Any | None = field(default=None, repr=False, compare=False)
 
 
 def is_faster_whisper_available() -> bool:
@@ -277,8 +289,36 @@ def _is_suspicious_record(record: dict[str, Any]) -> bool:
     return _is_hallucination_text(_clean_segment_text(record.get("text", "")))
 
 
-def _suspicious_groups(records: list[dict[str, Any]]) -> list[list[int]]:
-    groups: list[list[int]] = []
+def _suspicious_groups(
+    records: list[dict[str, Any]],
+    suspect_indices: Iterable[int] | None = None,
+) -> list[list[int]]:
+    if suspect_indices is not None:
+        indices: list[int] = []
+        seen: set[int] = set()
+        for raw in suspect_indices:
+            try:
+                idx = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(records) and idx not in seen:
+                seen.add(idx)
+                indices.append(idx)
+        indices.sort()
+        groups: list[list[int]] = []
+        for idx in indices:
+            if groups and groups[-1][-1] == idx - 1:
+                prev = records[idx - 1]
+                try:
+                    gap = float(records[idx].get("start", 0.0)) - float(prev.get("end", 0.0))
+                except (TypeError, ValueError):
+                    gap = 999.0
+                if gap <= 1.5:
+                    groups[-1].append(idx)
+                    continue
+            groups.append([idx])
+        return groups
+    groups = []
     for idx, record in enumerate(records):
         if not _is_suspicious_record(record):
             continue
@@ -361,6 +401,7 @@ def _retry_suspicious_records(
     records: list[dict[str, Any]],
     transcribe_kwargs: dict[str, Any],
     cancel_event: threading.Event | None = None,
+    suspect_indices: Iterable[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Recover lyrics/speech swallowed by hallucinated 30s Whisper windows.
 
@@ -369,7 +410,7 @@ def _retry_suspicious_records(
     they land inside the suspicious time range, are not themselves stock
     hallucinations, and do not duplicate a line that already exists next to it.
     """
-    groups = _suspicious_groups(records)
+    groups = _suspicious_groups(records, suspect_indices)
     if not groups:
         return records
     try:
@@ -545,12 +586,19 @@ def _retry_suspicious_records(
     return recovered
 
 
-def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
+def segments_to_cues(
+    segments: Iterable[Any],
+    *,
+    filter_hallucinations: bool = True,
+    clamp_durations: bool = True,
+) -> list[SubtitleCue]:
     """Convert faster-whisper segments (objects or dicts) into clean non-overlapping cues.
 
     Times are in seconds on faster-whisper segments; zero/negative duration segments are
     dropped, very short cues get a 200 ms minimum, and overlap with the next cue is trimmed
-    so the player's cue lookup never prefers a stale line.
+    so the player's cue lookup never prefers a stale line.  ``filter_hallucinations`` and
+    ``clamp_durations`` can be disabled when the caller wants the LLM to see and flag
+    suspicious lines first (``defer_retry``), keeping their raw spans for re-recognition.
     """
     cues: list[SubtitleCue] = []
     for seg in segments or []:
@@ -567,10 +615,11 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
         # high-no_speech segment: singing/dialogue over loud BGM routinely reaches
         # 0.8-0.95 and would lose real lines.  Only drop known stock phrases, plus
         # everyday phrases that shockingly span a full 30s non-speech window.
-        if _is_silence_hallucination(text, _segment_value(seg, "no_speech_prob", None)):
-            continue
-        if _is_stretched_hallucination({"start": start, "end": end, "text": text}):
-            continue
+        if filter_hallucinations:
+            if _is_silence_hallucination(text, _segment_value(seg, "no_speech_prob", None)):
+                continue
+            if _is_stretched_hallucination({"start": start, "end": end, "text": text}):
+                continue
         start_ms = max(0, int(round(start * 1000)))
         end_ms = max(start_ms + 200, int(round(end * 1000)))
         cues.append(SubtitleCue(start_ms=start_ms, end_ms=end_ms, text=text))
@@ -588,7 +637,7 @@ def segments_to_cues(segments: Iterable[Any]) -> list[SubtitleCue]:
             if prev.end_ms <= prev.start_ms:
                 prev.end_ms = prev.start_ms + 150
         cleaned.append(cue)
-    return clamp_long_cue_durations(cleaned)
+    return clamp_long_cue_durations(cleaned) if clamp_durations else cleaned
 
 
 def _require_faster_whisper():
@@ -651,6 +700,28 @@ def load_whisper_model(
     )
 
 
+def _transcribe_kwargs(language: str = "auto") -> dict[str, Any]:
+    """Shared Whisper options for the initial pass and post-LLM re-recognition."""
+    kwargs: dict[str, Any] = {
+        # Keep Silero VAD disabled: it treats music/singing as non-speech (so concert
+        # songs get no subtitles at all), and because its chunks are concatenated it
+        # remaps timestamps across the removed audio, stretching one short line over
+        # many minutes of silence. Without VAD, Whisper keeps the real timeline and
+        # transcribes both spoken and sung sections.
+        "vad_filter": False,
+        "beam_size": 5,
+        "condition_on_previous_text": False,
+        # The default 0.6 drops an entire 30s window whenever singing over BGM is
+        # misclassified as non-speech (no_speech_prob > 0.6 and low logprob).
+        # Only skip windows the model is almost certain contain no speech.
+        "no_speech_threshold": 0.95,
+    }
+    lang = normalize_generation_language(language)
+    if lang != "auto":
+        kwargs["language"] = lang
+    return kwargs
+
+
 def transcribe_video(
     video_path: str | Path,
     language: str = "auto",
@@ -660,13 +731,18 @@ def transcribe_video(
     status_callback: StatusCallback | None = None,
     cancel_event: threading.Event | None = None,
     model: Any | None = None,
+    defer_retry: bool = False,
 ) -> GenerationResult:
     """Transcribe a video's audio into timed cues using faster-whisper.
 
     ``language`` may be ``"auto"``, ``"ja"`` or ``"en"``.  With ``"auto"`` the detected
     language is checked and unsupported languages raise a clear error (the player teaches
     English and Japanese).  Pass ``model`` to inject a preloaded/fake model in tests.
+    ``defer_retry=True`` skips the heuristic shifted-window retry so the caller can run
+    it after the LLM returns the cues it considers problematic.
     """
+    # Validate the language early, before loading a model.
+    normalize_generation_language(language)
     vp = Path(video_path)
     if not vp.is_file():
         raise SubtitleGenerationError(f"找不到视频文件：{vp}")
@@ -688,22 +764,7 @@ def transcribe_video(
     if cancel_event is not None and cancel_event.is_set():
         raise SubtitleGenerationCancelled("已取消字幕生成")
 
-    kwargs: dict[str, Any] = {
-        # Keep Silero VAD disabled: it treats music/singing as non-speech (so concert
-        # songs get no subtitles at all), and because its chunks are concatenated it
-        # remaps timestamps across the removed audio, stretching one short line over
-        # many minutes of silence. Without VAD, Whisper keeps the real timeline and
-        # transcribes both spoken and sung sections.
-        "vad_filter": False,
-        "beam_size": 5,
-        "condition_on_previous_text": False,
-        # The default 0.6 drops an entire 30s window whenever singing over BGM is
-        # misclassified as non-speech (no_speech_prob > 0.6 and low logprob).
-        # Only skip windows the model is almost certain contain no speech.
-        "no_speech_threshold": 0.95,
-    }
-    if lang != "auto":
-        kwargs["language"] = lang
+    kwargs = _transcribe_kwargs(lang)
 
     def _collect_segments(active_model: Any) -> tuple[Any, list[Any]]:
         segments, active_info = active_model.transcribe(str(vp), **kwargs)
@@ -773,24 +834,32 @@ def transcribe_video(
         raise SubtitleGenerationCancelled("已取消字幕生成")
 
     records = [_segment_record(seg) for seg in raw_segments]
-    suspect_groups = _suspicious_groups(records)
-    if suspect_groups:
-        retry_audio = _decode_audio_for_retry(vp)
-        if retry_audio is not None:
-            if status_callback:
-                status_callback(
-                    f"检测到 {len(suspect_groups)} 个疑似幻觉片段，正在偏移窗口重新识别..."
-                )
-            retry_kwargs = dict(kwargs)
-            retry_kwargs["language"] = detected
-            try:
-                records = _retry_suspicious_records(
-                    model, retry_audio, records, retry_kwargs, cancel_event=cancel_event
-                )
-            finally:
-                del retry_audio
+    if not defer_retry:
+        suspect_groups = _suspicious_groups(records)
+        if suspect_groups:
+            retry_audio = _decode_audio_for_retry(vp)
+            if retry_audio is not None:
+                if status_callback:
+                    status_callback(
+                        f"检测到 {len(suspect_groups)} 个疑似幻觉片段，正在偏移窗口重新识别..."
+                    )
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["language"] = detected
+                try:
+                    records = _retry_suspicious_records(
+                        model, retry_audio, records, retry_kwargs, cancel_event=cancel_event
+                    )
+                finally:
+                    del retry_audio
 
-    cues = segments_to_cues(records)
+    if defer_retry:
+        # Keep raw spans and suspicious lines so the LLM can flag them for targeted
+        # re-recognition after it returns (and use the full audio range for retries).
+        cues = segments_to_cues(
+            records, filter_hallucinations=False, clamp_durations=False
+        )
+    else:
+        cues = segments_to_cues(records)
     if not cues:
         raise SubtitleGenerationError("未识别到可用的语音内容（视频可能没有对白或音轨）。")
 
@@ -803,7 +872,68 @@ def transcribe_video(
         duration_ms=int(round(duration * 1000)),
         model=model_size,
         device=resolved_device,
+        _whisper_model=model,
     )
+
+
+def recheck_suspect_cues(
+    video_path: str | Path,
+    cues: Iterable[SubtitleCue],
+    suspect_indices: Iterable[int] | None,
+    *,
+    model: Any,
+    language: str,
+    cancel_event: threading.Event | None = None,
+    status_callback: StatusCallback | None = None,
+) -> list[SubtitleCue]:
+    """Re-transcribe the cue ranges the LLM marked as problematic.
+
+    This is the old shifted-window recovery pass, moved to run after the LLM reply.
+    ``suspect_indices=None`` keeps the original heuristic (known stock hallucination
+    phrases) as a fallback when the LLM request failed.  Timings of unaffected cues are
+    kept; recovered lines are converted back to non-overlapping cues.
+    """
+    original = list(cues or [])
+    if not original:
+        return []
+    records = [
+        {
+            "start": max(0.0, cue.start_ms / 1000.0),
+            "end": max(0.0, cue.end_ms / 1000.0),
+            "text": cue.text,
+        }
+        for cue in original
+    ]
+    groups = _suspicious_groups(records, suspect_indices)
+    if not groups:
+        return original
+    audio = _decode_audio_for_retry(video_path)
+    if audio is None:
+        return original
+    if status_callback:
+        count = sum(len(group) for group in groups)
+        status_callback(f"AI 标记了 {count} 处疑似问题片段，正在重新识别音频...")
+    retry_kwargs = _transcribe_kwargs(language)
+    try:
+        try:
+            recovered = _retry_suspicious_records(
+                model,
+                audio,
+                records,
+                retry_kwargs,
+                cancel_event=cancel_event,
+                suspect_indices=suspect_indices,
+            )
+        except SubtitleGenerationCancelled:
+            raise
+        except Exception:
+            return original
+    finally:
+        del audio
+    if recovered is records:
+        return original
+    rechecked = segments_to_cues(recovered)
+    return rechecked or original
 
 
 def output_path_for_video(video_path: str | Path, language: str, output_dir: str | Path | None = None) -> Path:
@@ -811,6 +941,40 @@ def output_path_for_video(video_path: str | Path, language: str, output_dir: str
     vp = Path(video_path)
     base_dir = Path(output_dir) if output_dir else vp.parent
     return base_dir / f"{vp.stem}.whisper.{language}.srt"
+
+
+def _save_cues(cues: list[SubtitleCue], path: Path) -> None:
+    save_subtitle_file(cues, path, include_secondary=False)
+
+
+def _cues_differ(a: list[SubtitleCue], b: list[SubtitleCue]) -> bool:
+    if len(a) != len(b):
+        return True
+    return any(
+        (x.start_ms, x.end_ms, x.text) != (y.start_ms, y.end_ms, y.text)
+        for x, y in zip(a, b)
+    )
+
+
+def _join_errors(existing: str, message: str) -> str:
+    if not message:
+        return existing
+    return f"{existing}；{message}" if existing else message
+
+
+def _heuristic_problem_indices(cues: Iterable[SubtitleCue]) -> list[int]:
+    """Cue indices the old local hallucination checks would have retried."""
+    indices: list[int] = []
+    for idx, cue in enumerate(cues):
+        if _is_hallucination_text(cue.text) or _is_stretched_hallucination(
+            {
+                "start": cue.start_ms / 1000.0,
+                "end": cue.end_ms / 1000.0,
+                "text": cue.text,
+            }
+        ):
+            indices.append(idx)
+    return indices
 
 
 def generate_subtitles_for_video(
@@ -823,26 +987,159 @@ def generate_subtitles_for_video(
     status_callback: StatusCallback | None = None,
     cancel_event: threading.Event | None = None,
     model: Any | None = None,
+    optimize_config: AiOptimizationConfig | None = None,
+    media_title: str = "",
+    media_metadata: dict[str, str] | None = None,
 ) -> GenerationResult:
     """Transcribe one video and save ``<video>.whisper.<lang>.srt`` next to it.
 
     This is the high-level entry point used by the Subtitle Studio UI and by callers that
-    want a one-call "process video → subtitle file" function.
+    want a one-call "process video → subtitle file" function.  When ``optimize_config`` is
+    enabled and has an OpenCode Go API key, the saved initial Whisper cues are sent to the
+    LLM together with the media title, metadata and neighboring lines, and the file is
+    replaced with the corrected text while keeping all original timings.  Lines the LLM
+    flags as likely hallucinated/garbled are then re-transcribed by Whisper using the
+    structured-window recovery pass (moved here from the pre-LLM transcript stage).
+    Any AI failure leaves the initial Whisper subtitles in place (with the previous
+    heuristic recovery used as a fallback).
     """
-    result = transcribe_video(
-        video_path=video_path,
-        language=language,
-        model_size=model_size,
-        device=device,
-        progress_callback=progress_callback,
-        status_callback=status_callback,
-        cancel_event=cancel_event,
-        model=model,
+    ai_requested = bool(
+        optimize_config is not None
+        and optimize_config.enabled
+        and optimize_config.ready
     )
+    transcribe_options: dict[str, Any] = {
+        "video_path": video_path,
+        "language": language,
+        "model_size": model_size,
+        "device": device,
+        "progress_callback": progress_callback,
+        "status_callback": status_callback,
+        "cancel_event": cancel_event,
+        "model": model,
+    }
+    if ai_requested:
+        transcribe_options["defer_retry"] = True
+    result = transcribe_video(**transcribe_options)
     out_path = output_path_for_video(video_path, result.language, output_dir=output_dir)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     save_subtitle_file(result.cues, out_path, include_secondary=False)
     result.output_path = out_path
+
+    if optimize_config is not None and optimize_config.enabled:
+        problem_indices: list[int] = []
+        if not optimize_config.ready:
+            result.ai_error = "未配置 OpenCode Go API Key，已跳过 AI 优化"
+        else:
+            local_heuristic_indices = _heuristic_problem_indices(result.cues)
+            if status_callback:
+                status_callback(
+                    f"初版字幕已保存（{len(result.cues)} 句），正在请求 AI 优化字幕..."
+                )
+            fallback_title = str(media_title or Path(video_path).stem)
+            try:
+                optimization = optimize_subtitles(
+                    result.cues,
+                    config=optimize_config,
+                    language=result.language,
+                    title=fallback_title,
+                    metadata=media_metadata or {},
+                    status_callback=status_callback,
+                    cancel_event=cancel_event,
+                )
+            except AiSubtitleOptimizationCancelled as exc:
+                raise SubtitleGenerationCancelled("已取消字幕生成") from exc
+            except Exception as exc:  # noqa: BLE001 - keep the initial Whisper subtitles
+                result.ai_error = str(exc) or exc.__class__.__name__
+            else:
+                result.ai_error = optimization.error
+                problem_indices = list(optimization.problem_indices)
+                if optimization.optimized_batches > 0:
+                    result.ai_optimized = True
+                    result.ai_changed_count = optimization.changed_count
+                    if optimization.changed_count > 0:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise SubtitleGenerationCancelled("已取消字幕生成")
+                        try:
+                            _save_cues(optimization.cues, out_path)
+                        except Exception as exc:  # noqa: BLE001 - initial SRT stays valid
+                            result.ai_error = _join_errors(
+                                result.ai_error, f"保存 AI 优化字幕失败：{exc}"
+                            )
+                            result.ai_optimized = False
+                            result.ai_changed_count = 0
+                        else:
+                            result.cues = optimization.cues
+
+            # Run the old shifted-window recovery pass after the LLM returns,
+            # targeting the union of the LLM's flagged ids and local hallucination
+            # checks (so AI failure still falls back to the previous recovery).
+            target_indices = sorted(
+                set(problem_indices)
+                | set(local_heuristic_indices)
+                | set(_heuristic_problem_indices(result.cues))
+            )
+            whisper_model = getattr(result, "_whisper_model", None)
+            try:
+                if target_indices and whisper_model is not None:
+                    if status_callback:
+                        source = "AI 标记" if problem_indices else "本地规则检测"
+                        status_callback(
+                            f"{source}了 {len(target_indices)} 处疑似问题片段，正在重新识别音频..."
+                        )
+                    rechecked = recheck_suspect_cues(
+                        video_path,
+                        result.cues,
+                        target_indices,
+                        model=whisper_model,
+                        language=result.language,
+                        cancel_event=cancel_event,
+                    )
+                    result.ai_rechecked_count = len(target_indices)
+                    if _cues_differ(result.cues, rechecked):
+                        _save_cues(rechecked, out_path)
+                        result.cues = rechecked
+                elif target_indices:
+                    result.ai_error = _join_errors(
+                        result.ai_error, "缺少语音模型，无法重新识别标记的问题片段"
+                    )
+            except SubtitleGenerationCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep optimized/initial cues
+                result.ai_error = _join_errors(
+                    result.ai_error, f"重新识别问题片段失败：{exc}"
+                )
+
+        # Deferred cues keep their raw Whisper spans until after the AI/recheck pass;
+        # apply the normal plausible-duration cap before handing the result back.
+        normalized = clamp_long_cue_durations(result.cues)
+        if _cues_differ(result.cues, normalized):
+            try:
+                _save_cues(normalized, out_path)
+            except Exception as exc:  # noqa: BLE001 - keep cues already written
+                result.ai_error = _join_errors(result.ai_error, f"保存字幕失败：{exc}")
+            else:
+                result.cues = normalized
+
+        if result.ai_optimized:
+            if status_callback:
+                extra = (
+                    f"，重新识别 {result.ai_rechecked_count} 处问题片段"
+                    if result.ai_rechecked_count
+                    else ""
+                )
+                if result.ai_error:
+                    status_callback(
+                        f"AI 优化部分完成（修改 {result.ai_changed_count} 处{extra}）：{result.ai_error}"
+                    )
+                elif result.ai_changed_count or result.ai_rechecked_count:
+                    status_callback(
+                        f"AI 优化完成：共校正 {result.ai_changed_count} 处字幕{extra}"
+                    )
+                else:
+                    status_callback("AI 优化完成：未发现需要修改的内容")
+        elif result.ai_error and status_callback:
+            status_callback(f"AI 优化未应用，已保留 Whisper 初版：{result.ai_error}")
     return result
 
 
@@ -918,6 +1215,7 @@ __all__ = [
     "load_whisper_model",
     "normalize_generation_language",
     "output_path_for_video",
+    "recheck_suspect_cues",
     "segments_to_cues",
     "transcribe_video",
 ]

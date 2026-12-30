@@ -2619,6 +2619,9 @@ class MainWindow(QMainWindow):
         self.settings = updated
         self.store.save_settings(self.settings)
         self._apply_settings()
+        sub_dialog = getattr(self, "_sub_dialog", None)
+        if sub_dialog is not None:
+            sub_dialog.sync_generation_settings()
 
     def _apply_settings(self) -> None:
         s = self.settings
@@ -2688,6 +2691,9 @@ class MainWindow(QMainWindow):
             self._sub_dialog.seek_video_ms_requested.connect(self._seek_from_studio)
             self._sub_dialog.generated_subtitle_ready.connect(self._on_generated_subtitle_ready)
             self._sub_dialog.generation_settings_changed.connect(self._on_generation_settings_changed)
+            self._sub_dialog.open_ai_settings_requested.connect(
+                lambda: self.open_settings_dialog(3)
+            )
         else:
             self._sub_dialog._tabs.setCurrentIndex(tab_idx)
             self._sub_dialog.refresh_state()
@@ -2722,7 +2728,20 @@ class MainWindow(QMainWindow):
             self.settings.whisper_model = model
         if device:
             self.settings.whisper_device = device
+        if hasattr(updated, "ai_optimize_enabled"):
+            self.settings.ai_optimize_enabled = bool(updated.ai_optimize_enabled)
+            self.settings.ai_optimize_provider = getattr(
+                updated, "ai_optimize_provider", self.settings.ai_optimize_provider
+            )
+            self.settings.ai_optimize_api_key = getattr(
+                updated, "ai_optimize_api_key", self.settings.ai_optimize_api_key
+            )
+            self.settings.ai_optimize_model = getattr(
+                updated, "ai_optimize_model", self.settings.ai_optimize_model
+            )
         self.store.save_settings(self.settings)
+        if self._settings_dialog is not None:
+            self._settings_dialog.sync_settings(self.settings)
 
     def _on_subtitle_files_downloaded(self, paths: list[Path]) -> None:
         if not paths:

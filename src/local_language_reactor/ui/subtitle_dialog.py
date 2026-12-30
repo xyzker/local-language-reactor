@@ -31,6 +31,11 @@ from PySide6.QtWidgets import (
 )
 
 from local_language_reactor.config import AppSettings
+from local_language_reactor.subtitles.ai_optimizer import (
+    DEFAULT_OPENCODE_GO_MODEL,
+    OPENCODE_GO_PROVIDER,
+    AiOptimizationConfig,
+)
 from local_language_reactor.subtitles.calibrator import (
     FPS_PRESETS,
     align_cue_to_time,
@@ -92,6 +97,7 @@ class SubtitleStudioDialog(QDialog):
     rescan_tracks_requested = Signal()
     calibrated_cues_applied = Signal(list)  # list[SubtitleCue]
     seek_video_ms_requested = Signal(int)
+    open_ai_settings_requested = Signal()
 
     def __init__(
         self,
@@ -190,6 +196,7 @@ class SubtitleStudioDialog(QDialog):
         self._work_cues = clone_cues(curr)
         self._refresh_cal_table()
         self._update_gen_output_hint()
+        self._update_gen_ai_hint()
 
     # -------------------- Tab 1: Search & Download --------------------
     def _build_search_tab(self) -> QWidget:
@@ -1033,6 +1040,18 @@ class SubtitleStudioDialog(QDialog):
         self._gen_output_hint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
         self._gen_output_hint.setWordWrap(True)
 
+        self._gen_ai_optimize_chk = QCheckBox("启用 AI 字幕优化（OpenCode Go）")
+        self._gen_ai_optimize_chk.setChecked(bool(self._settings.ai_optimize_enabled))
+        self._gen_ai_optimize_chk.toggled.connect(self._on_gen_ai_optimize_toggled)
+        self._btn_gen_ai_settings = QPushButton("AI 设置...")
+        self._btn_gen_ai_settings.clicked.connect(self.open_ai_settings_requested.emit)
+        ai_row = QHBoxLayout()
+        ai_row.setContentsMargins(0, 0, 0, 0)
+        ai_row.setSpacing(8)
+        ai_row.addWidget(self._gen_ai_optimize_chk)
+        ai_row.addWidget(self._btn_gen_ai_settings)
+        ai_row.addStretch(1)
+
         form.addWidget(QLabel("识别语言："), 0, 0)
         form.addWidget(self._gen_lang_combo, 0, 1)
         form.addWidget(QLabel("Whisper 模型："), 1, 0)
@@ -1041,9 +1060,17 @@ class SubtitleStudioDialog(QDialog):
         form.addWidget(self._gen_device_combo, 2, 1)
         form.addWidget(QLabel("输出位置："), 3, 0)
         form.addWidget(self._gen_save_next_chk, 3, 1)
+        form.addWidget(QLabel("AI 优化："), 4, 0)
+        form.addLayout(ai_row, 4, 1)
         form.setColumnStretch(1, 1)
         lay.addLayout(form)
         lay.addWidget(self._gen_output_hint)
+
+        self._gen_ai_hint = QLabel("")
+        self._gen_ai_hint.setWordWrap(True)
+        self._gen_ai_hint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        lay.addWidget(self._gen_ai_hint)
+        self._update_gen_ai_hint()
 
         action_row = QHBoxLayout()
         self._btn_gen_start = QPushButton("🎙 开始生成字幕")
@@ -1104,6 +1131,47 @@ class SubtitleStudioDialog(QDialog):
         lang_tag = "ja/en" if lang == "auto" else lang
         hint.setText(f"输出路径示例：{target_dir / (Path(vp).stem + '.whisper.' + lang_tag + '.srt')}（模型：{model}）")
 
+    def _on_gen_ai_optimize_toggled(self, checked: bool) -> None:
+        self._settings.ai_optimize_enabled = bool(checked)
+        self._update_gen_ai_hint()
+        self.generation_settings_changed.emit(self._settings)
+
+    def _update_gen_ai_hint(self) -> None:
+        hint = getattr(self, "_gen_ai_hint", None)
+        chk = getattr(self, "_gen_ai_optimize_chk", None)
+        if hint is None or chk is None:
+            return
+        model = str(getattr(self._settings, "ai_optimize_model", "") or "").strip()
+        model = model or DEFAULT_OPENCODE_GO_MODEL
+        if not chk.isChecked():
+            hint.setText("AI 优化已关闭：只保存并加载 Whisper 初版字幕。")
+            hint.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+            return
+        key = str(getattr(self._settings, "ai_optimize_api_key", "") or "").strip()
+        if not key:
+            hint.setText(
+                "⚠ 尚未填写 OpenCode Go API Key，将跳过 AI 优化；"
+                "点击「AI 设置...」填写后生效。"
+            )
+            hint.setStyleSheet("color: #fbbf24; font-size: 11.5px;")
+            return
+        hint.setText(
+            f"✅ 初版字幕保存后，将由 OpenCode Go · {model} 根据标题与上下文校正错词、"
+            "同音字、专有名词与标点（消耗 API 额度；失败时自动保留初版）。"
+        )
+        hint.setStyleSheet("color: #4ade80; font-size: 11.5px;")
+
+    def sync_generation_settings(self) -> None:
+        """Refresh AI controls after settings were changed in the settings dialog."""
+        if self._gen_running:
+            return
+        chk = getattr(self, "_gen_ai_optimize_chk", None)
+        if chk is not None:
+            chk.blockSignals(True)
+            chk.setChecked(bool(self._settings.ai_optimize_enabled))
+            chk.blockSignals(False)
+        self._update_gen_ai_hint()
+
     def _start_generation(self) -> None:
         if self._gen_running:
             return
@@ -1125,12 +1193,39 @@ class SubtitleStudioDialog(QDialog):
         self._settings.whisper_language = language
         self._settings.whisper_model = model_size
         self._settings.whisper_device = device
+        optimize_enabled = bool(self._gen_ai_optimize_chk.isChecked())
+        self._settings.ai_optimize_enabled = optimize_enabled
         self.generation_settings_changed.emit(self._settings)
+        ai_config = AiOptimizationConfig(
+            enabled=optimize_enabled,
+            provider=str(
+                getattr(self._settings, "ai_optimize_provider", "") or OPENCODE_GO_PROVIDER
+            ),
+            api_key=str(getattr(self._settings, "ai_optimize_api_key", "") or "").strip(),
+            model=str(getattr(self._settings, "ai_optimize_model", "") or "").strip()
+            or DEFAULT_OPENCODE_GO_MODEL,
+        )
+        optimize_active = ai_config.ready
+        media_title = ""
+        media_metadata: dict[str, str] = {}
+        if optimize_active:
+            raw_meta = self._get_song_metadata() or {}
+            if isinstance(raw_meta, dict):
+                media_metadata = {
+                    str(k): str(v)
+                    for k, v in raw_meta.items()
+                    if k != "title" and str(v or "").strip()
+                }
+                media_title = str(raw_meta.get("title") or "").strip()
+            if not media_title:
+                media_title = Path(vp).stem
 
         self._gen_running = True
         self._gen_cancel_event = threading.Event()
         self._btn_gen_start.setEnabled(False)
         self._btn_gen_cancel.setEnabled(True)
+        self._gen_ai_optimize_chk.setEnabled(False)
+        self._btn_gen_ai_settings.setEnabled(False)
         self._gen_progress_bar.setValue(0)
         self._gen_preview_lbl.setText("")
         self._gen_status_lbl.setText("准备生成字幕（首次使用该模型会自动下载，请耐心等待）...")
@@ -1140,6 +1235,13 @@ class SubtitleStudioDialog(QDialog):
 
         def _worker() -> None:
             try:
+                extra_kwargs: dict[str, object] = {}
+                if optimize_active:
+                    extra_kwargs = {
+                        "optimize_config": ai_config,
+                        "media_title": media_title,
+                        "media_metadata": media_metadata,
+                    }
                 result = generate_subtitles_for_video(
                     vp,
                     language=language,
@@ -1151,13 +1253,19 @@ class SubtitleStudioDialog(QDialog):
                     ),
                     status_callback=lambda msg: self._gen_progress.emit({"status": msg}),
                     cancel_event=cancel_event,
+                    **extra_kwargs,
                 )
+                ai_error = str(getattr(result, "ai_error", "") or "")
                 self._gen_finished.emit(
                     {
                         "ok": True,
                         "path": str(result.output_path or ""),
                         "language": result.language,
                         "cues": len(result.cues),
+                        "ai_optimized": bool(getattr(result, "ai_optimized", False)),
+                        "ai_changed": int(getattr(result, "ai_changed_count", 0) or 0),
+                        "ai_rechecked": int(getattr(result, "ai_rechecked_count", 0) or 0),
+                        "ai_error": ai_error,
                     }
                 )
             except SubtitleGenerationCancelled as exc:
@@ -1196,6 +1304,8 @@ class SubtitleStudioDialog(QDialog):
         self._gen_cancel_event = None
         self._btn_gen_start.setEnabled(True)
         self._btn_gen_cancel.setEnabled(False)
+        self._gen_ai_optimize_chk.setEnabled(True)
+        self._btn_gen_ai_settings.setEnabled(True)
         if self._gen_progress_bar.maximum() == 0:
             self._gen_progress_bar.setRange(0, 100)
         if not isinstance(info, dict):
@@ -1214,9 +1324,29 @@ class SubtitleStudioDialog(QDialog):
         path = str(info.get("path") or "")
         lang = str(info.get("language") or "")
         cues_n = int(info.get("cues") or 0)
-        self._gen_status_lbl.setText(
-            f"✅ 已生成 {cues_n} 句{language_label(lang)}字幕并加载：{path}"
-        )
+        ai_optimized = bool(info.get("ai_optimized"))
+        ai_changed = int(info.get("ai_changed") or 0)
+        ai_rechecked = int(info.get("ai_rechecked") or 0)
+        ai_error = str(info.get("ai_error") or "")
+        base_status = f"✅ 已生成 {cues_n} 句{language_label(lang)}字幕并加载：{path}"
+        if ai_optimized:
+            if ai_changed:
+                note = f" · AI 已优化 {ai_changed} 处"
+            else:
+                note = " · AI 已校验（无需修改）"
+            if ai_rechecked:
+                note += f" · 重新识别 {ai_rechecked} 处问题片段"
+            if ai_error:
+                note += f"（部分批次失败：{ai_error}）"
+            self._gen_status_lbl.setText(base_status + note)
+        elif ai_error:
+            if ai_rechecked:
+                base_status += f" · 已重新识别 {ai_rechecked} 处问题片段"
+            self._gen_status_lbl.setText(
+                base_status + f"\n⚠ AI 优化未应用：{ai_error}（已保留 Whisper 初版）"
+            )
+        else:
+            self._gen_status_lbl.setText(base_status)
         if path and Path(path).is_file():
             self.generated_subtitle_ready.emit(path, lang)
             self.refresh_state()

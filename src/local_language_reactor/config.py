@@ -162,6 +162,11 @@ class AppSettings:
     whisper_language: str = "auto"  # "auto" | "en" | "ja"
     whisper_model: str = "small"
     whisper_device: str = "auto"  # "auto" | "cuda" | "cpu"
+    # 初版字幕生成后的 AI 优化（当前支持 OpenCode Go，默认 deepseek-v4.1-flash）
+    ai_optimize_enabled: bool = True
+    ai_optimize_provider: str = "opencode_go"
+    ai_optimize_api_key: str = ""
+    ai_optimize_model: str = "deepseek-v4.1-flash"
     show_sidebar: bool = True
     auto_scroll_sidebar: bool = True
     font_family: str = "default"
@@ -199,6 +204,16 @@ class AppSettings:
             elif f_name == "whisper_device":
                 dev = str(val or "auto").strip().lower()
                 kwargs[f_name] = dev if dev in ("auto", "cuda", "cpu") else "auto"
+            elif f_name == "ai_optimize_enabled":
+                kwargs[f_name] = bool(val)
+            elif f_name == "ai_optimize_provider":
+                provider = str(val or "opencode_go").strip().lower()
+                kwargs[f_name] = provider if provider == "opencode_go" else "opencode_go"
+            elif f_name == "ai_optimize_api_key":
+                kwargs[f_name] = str(val or "").strip()
+            elif f_name == "ai_optimize_model":
+                model = str(val or "").strip()
+                kwargs[f_name] = model or "deepseek-v4.1-flash"
             elif f_name == "recent_files":
                 kwargs[f_name] = [str(p) for p in val if isinstance(p, str)][:12] if isinstance(val, list) else []
             else:
