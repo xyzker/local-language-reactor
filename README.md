@@ -46,7 +46,7 @@
      uv pip install --python .venv\Scripts\python.exe nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-runtime-cu12
      ```
      （即 `uv sync --extra gpu` 对应的可选依赖，约 2GB）。程序启动识别时会自动把 `.venv\Lib\site-packages\nvidia\*\bin` 加入 DLL 搜索路径；缺少这些 DLL 或 GPU 不可用时会自动回退到 CPU，不影响使用。
-   - 实时进度条与识别文本预览，可随时取消；完成后保存为同目录 `视频名.whisper.<ja|en>.srt`（或应用数据目录）并**自动加载为当前字幕轨**，随后可直接使用日语/英语查词、拖选短语、整句中文翻译与时间轴校准。
+   - 实时进度条与识别文本预览，可随时取消；生成任务在后台线程执行，**关闭字幕中心窗口不会中断任务**，再次打开窗口可继续查看进度、取消或查看完成结果。完成后保存为同目录 `视频名.whisper.<ja|en>.srt`（或应用数据目录）并**自动加载为当前字幕轨**，随后可直接使用日语/英语查词、拖选短语、整句中文翻译与时间轴校准。
    - **AI 字幕优化（OpenCode Go · 默认 `deepseek-v4.1-flash`）**：初版 Whisper 字幕保存后，如果已在「设置 → 🤖 AI 字幕优化」中填写 OpenCode Go API Key 并开启优化，会按批把**视频标题、媒体信息（歌手 / 专辑）、初版字幕内容以及前后文 context** 发送给大模型，校正听写错词、同音字、专有名词、标点等问题；所有原始时间轴保持不变，模型只返回修正后的文本行。模型还会在回复的 `recheck` 中标记疑似幻觉、乱码或无法从文本判断的对白；这些音频片段随后会用原有偏移窗口重新识别逻辑（`faster-whisper`）重新识别并写回字幕，因此原来的启发式重新识别现在在大模型返回之后执行（AI 请求整体失败时仍会自动回退到原有启发式重新识别，兜底保留初版）。请求格式参考 `dual-sub-replay`：`POST https://opencode.ai/inference/go/openai/v1/chat/completions`，携带 `Authorization: Bearer <API Key>`、`User-Agent` 和 OpenCode Go 要求的 `x-opencode-session`（同一轮优化复用同一会话 ID）；接口失败、额度不足或取消时自动保留并加载 Whisper 初版字幕，不影响本地生成。可在生成页取消勾选「启用 AI 字幕优化」只使用本地 Whisper，或点击「AI 设置...」直接打开配置。
 
 ## 快捷键一览

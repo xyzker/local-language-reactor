@@ -3354,6 +3354,9 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
         self._save_current_video_state(force=True)
+        sub_dialog = getattr(self, "_sub_dialog", None)
+        if sub_dialog is not None:
+            sub_dialog.shutdown()
         self.speaker.stop()
         self._video_widget.cleanup()
         super().closeEvent(event)

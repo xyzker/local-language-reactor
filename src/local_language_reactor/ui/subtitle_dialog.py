@@ -1103,6 +1103,7 @@ class SubtitleStudioDialog(QDialog):
         note = QLabel(
             "提示：日语准确率建议使用 medium / large-v3 / large-v3-turbo；"
             "有 NVIDIA 显卡时可在「计算设备」选 GPU（需系统安装 CUDA/cuDNN，失败会自动回退 CPU）。"
+            "生成期间可关闭本窗口，任务会在后台继续，重新打开仍可查看进度或取消。"
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #64748b; font-size: 11px;")
@@ -1357,9 +1358,16 @@ class SubtitleStudioDialog(QDialog):
         if timer is not None and not timer.isActive():
             timer.start()
 
+    def shutdown(self) -> None:
+        """Cancel an in-flight generation when the application is exiting."""
+        cancel_event = self._gen_cancel_event
+        if cancel_event is not None and self._gen_running:
+            cancel_event.set()
+
     def closeEvent(self, event) -> None:
         timer = getattr(self, "_time_timer", None)
         if timer is not None:
             timer.stop()
-        self._cancel_generation()
+        # Closing only hides the dialog: a running Whisper job keeps going in
+        # the background, and reopening this dialog shows its live progress.
         super().closeEvent(event)

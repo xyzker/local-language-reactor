@@ -827,6 +827,94 @@ def test_generation_language_choice_is_remembered(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def test_subtitle_generation_keeps_running_after_dialog_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _make_app()
+    from local_language_reactor.subtitles.generator import GenerationResult
+    from local_language_reactor.ui import subtitle_dialog as dialog_mod
+    from local_language_reactor.ui.main_window import MainWindow
+
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"0")
+    out_srt = tmp_path / "demo.whisper.ja.srt"
+    first_progress = threading.Event()
+    release = threading.Event()
+
+    def fake_generate(vp, language="auto", model_size="small", device="auto", output_dir=None,
+                      progress_callback=None, status_callback=None, cancel_event=None, model=None,
+                      **kwargs):
+        if status_callback:
+            status_callback("正在识别语音...")
+        if progress_callback:
+            progress_callback(0.42, "こんにちは", 4000)
+        first_progress.set()
+        while not release.wait(0.01):
+            if cancel_event is not None and cancel_event.is_set():
+                raise SubtitleGenerationCancelled("已取消")
+        out_srt.write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nこんにちは\n", encoding="utf-8"
+        )
+        if progress_callback:
+            progress_callback(1.0, "こんにちは", 1000)
+        return GenerationResult(cues=[], language="ja", duration_ms=1000, output_path=out_srt)
+
+    monkeypatch.setattr(dialog_mod, "generate_subtitles_for_video", fake_generate)
+
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    try:
+        win._video_path = str(video)
+        win.open_subtitle_studio(3)
+        dlg = win._sub_dialog
+        dlg._gen_lang_combo.setCurrentIndex(dlg._gen_lang_combo.findData("ja"))
+        dlg._start_generation()
+        assert first_progress.wait(2)
+        deadline = time.time() + 2
+        while dlg._gen_progress_bar.value() != 42 and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert dlg._gen_progress_bar.value() == 42
+        assert "正在识别语音" in dlg._gen_status_lbl.text()
+        cancel_event = dlg._gen_cancel_event
+
+        dlg.close()
+        app.processEvents()
+        assert not dlg.isVisible()
+        assert dlg._gen_running
+        assert cancel_event is not None and not cancel_event.is_set()
+
+        # Reopening while the job is still running shows the same live progress.
+        win.open_subtitle_studio(3)
+        app.processEvents()
+        assert win._sub_dialog is dlg
+        assert dlg.isVisible()
+        assert dlg._gen_progress_bar.value() == 42
+        assert dlg._gen_cancel_event is cancel_event
+
+        # Close again and let the background task finish while hidden.
+        dlg.close()
+        app.processEvents()
+        release.set()
+        deadline = time.time() + 3
+        while dlg._gen_running and time.time() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert not dlg._gen_running
+        assert out_srt.is_file()
+        assert win._tracks and win._tracks[-1].source == "generated"
+
+        win.open_subtitle_studio(3)
+        app.processEvents()
+        assert dlg.isVisible()
+        assert dlg._gen_progress_bar.value() == 100
+        assert "已生成" in dlg._gen_status_lbl.text()
+    finally:
+        release.set()
+        win.close()
+        app.processEvents()
+
+
 def test_dialog_generation_worker_updates_progress_and_emits_path(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     app = _make_app()
