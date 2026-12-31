@@ -31,10 +31,20 @@ EDGE_PUNCT_RE = re.compile(
 
 @dataclass(slots=True)
 class JaSegment:
-    """One segment of Japanese text: a candidate word or plain punctuation/space."""
+    """One segment of Japanese text: a candidate word or plain punctuation/space.
+
+    ``pos1``/``pos2``/``conj_form`` carry MeCab/UniDic part-of-speech metadata when
+    ``fugashi`` is available.  They let :func:`segment_words` tell real conjugation
+    tails (助動詞, て/ば, subsidiary verbs) apart from following nouns/particles, so
+    only genuinely inflected words are re-joined.  The script-run fallback leaves
+    them empty.
+    """
 
     text: str
     word: bool
+    pos1: str = ""
+    pos2: str = ""
+    conj_form: str = ""
 
 
 def is_japanese_text(text: str) -> bool:
@@ -178,17 +188,27 @@ def raw_segments(text: str) -> list[JaSegment]:
                 continue
             feature = getattr(tok, "feature", None)
             pos1 = getattr(feature, "pos1", "")
+            pos2 = getattr(feature, "pos2", "")
+            conj_form = getattr(feature, "cForm", "")
             if not pos1:
                 # UniDic feature objects normally expose the POS; fall back to symbols.
                 try:
                     pos1 = str(feature[0])
                 except Exception:
                     pos1 = ""
+            if not pos2:
+                try:
+                    pos2 = str(feature[1])
+                except Exception:
+                    pos2 = ""
+            pos1 = "" if pos1 == "*" else str(pos1 or "")
+            pos2 = "" if pos2 == "*" else str(pos2 or "")
+            conj_form = "" if conj_form in (None, "*") else str(conj_form)
             is_word = bool(piece.strip()) and pos1 not in ("補助記号", "記号", "空白", "")
             if pos1 == "":
                 # A missing POS still leaves script-run words; make sure punctuation is not a word.
                 is_word = bool(piece.strip()) and all(_classify_char(ch) != "other" for ch in piece)
-            out.append(JaSegment(piece, is_word))
+            out.append(JaSegment(piece, is_word, pos1, pos2, conj_form))
     except Exception:
         return _scan_segments(s)
     return out or _scan_segments(s)
@@ -244,29 +264,73 @@ def kana_pronunciation(text: str) -> str:
 
 ABSORB_MAX_CHARS = 8
 ABSORB_MAX_PARTS = 6
-TRAILING_PARTICLES = {
-    "は", "が", "を", "に", "で", "と", "へ", "も", "の", "や", "か", "ね", "よ",
-    "わ", "ぞ", "ぜ", "さ", "な", "し", "ばかり", "から", "まで",
-}
 
 
 def _can_absorb_tail(base_text: str, tail: str) -> bool:
+    """Fallback heuristic used only when no POS metadata is available."""
     s = str(base_text or "")
     if not s:
         return False
-    last = s[-1]
-    if is_kana_only(last):
-        return True
-    if KANJI_RE.match(last):
-        if count_kanji(s) <= 1:
-            return True
-        return bool(re.match(r"^[かくけこ]", str(tail or "")))
+    # Without a morphological analyzer, only kanji-containing stems are safe to re-join;
+    # kana-only words (あなた, もう, こと, ...) would otherwise swallow whole clauses.
+    return has_kanji(s)
+
+
+# Standalone function words that must never be attached to a preceding noun/stem in the
+# no-POS fallback path (deinflect is permissive enough to accept 学生 + だった).
+_FALLBACK_NON_ATTACHING = {
+    "は", "が", "を", "に", "で", "と", "へ", "も", "の", "や", "か", "ね", "よ",
+    "だ", "です", "だった", "でした", "だろう", "でしょう", "ます", "ました", "ません",
+}
+
+
+_INFLECTING_POS = ("動詞", "形容詞", "助動詞")
+_CONNECTIVE_PARTICLES = ("て", "で")
+_CONNECTIVE_SUFFIXES = ("ながら", "たり", "だり", "つつ")
+
+
+def _can_attach_tail(last: JaSegment, nxt: JaSegment) -> bool:
+    """Whether ``nxt`` is a conjugation tail belonging to the word ending at ``last``.
+
+    UniDic splits conjugated words into a stem plus auxiliaries (食べ + まし + た,
+    使っ + て + い + ます, 帰ら + なけれ + ば).  Only those grammatical continuations
+    may be re-joined; particles, nouns, adverbs and independent verbs stay separate.
+    """
+    if not nxt.word or not nxt.pos1:
+        return False
+    form = last.conj_form
+
+    if nxt.pos1 == "助動詞":
+        if last.pos1 == "助動詞":
+            # Auxiliary chains: まし + た, じゃっ + た, だっ + た.
+            return form.startswith(("連用形", "未然形", "仮定形"))
+        if last.pos1 in ("動詞", "形容詞"):
+            # 食べ + ます / なけれ, 高かっ + た, 行っ + たら.
+            return form.startswith(("連用形", "未然形"))
+        return last.pos1 == "助詞" and last.pos2 == "接続助詞" and last.text in _CONNECTIVE_PARTICLES
+
+    if nxt.pos1 == "助詞" and nxt.pos2 == "接続助詞":
+        if nxt.text == "ば":
+            # 行け + ば, なけれ + ば.
+            return form.startswith("仮定形")
+        if nxt.text in _CONNECTIVE_PARTICLES or nxt.text in _CONNECTIVE_SUFFIXES:
+            # 食べ + て, 飲ん + で, 食べ + ながら, 行っ + たり.
+            return form.startswith("連用形")
+        return False
+
+    if nxt.pos1 == "動詞" and nxt.pos2 == "非自立可能":
+        # Subsidiary verbs directly after て/で: 使って + いる, 食べて + みる, 行って + しまう.
+        return last.pos1 == "助詞" and last.pos2 == "接続助詞" and last.text in _CONNECTIVE_PARTICLES
+
+    if nxt.pos1 == "形容詞" and nxt.pos2 == "非自立可能" and nxt.text in ("ない", "無い"):
+        # 高く + ない (UniDic tags the negative ない as an adjective when it follows 連用形).
+        return last.pos1 in ("動詞", "形容詞") and form.startswith("連用形")
+
     return False
 
 
-def segment_words(text: str) -> list[JaSegment]:
-    """Segment Japanese text and re-join kana tails that form conjugated words."""
-    segs = raw_segments(text)
+def _segment_words_without_features(segs: list[JaSegment]) -> list[JaSegment]:
+    """Conservative re-joining for the script-run fallback tokenizer."""
     out: list[JaSegment] = []
     i = 0
     while i < len(segs):
@@ -275,34 +339,69 @@ def segment_words(text: str) -> list[JaSegment]:
             out.append(seg)
             i += 1
             continue
-
-        best_end = i
         merged = seg.text
-        acc = ""
         j = i + 1
         while j < len(segs):
             nxt = segs[j]
             if not nxt.word or not is_hiragana_only(nxt.text):
                 break
-            acc += nxt.text
-            if len(acc) > ABSORB_MAX_CHARS or j - i > ABSORB_MAX_PARTS:
+            if nxt.text in _FALLBACK_NON_ATTACHING:
                 break
-            if not _can_absorb_tail(seg.text, acc):
+            if len(merged) + len(nxt.text) > ABSORB_MAX_CHARS or (j - i + 1) > ABSORB_MAX_PARTS:
                 break
-            candidate = seg.text + acc
-            if candidate[-1] in TRAILING_PARTICLES:
-                j += 1
-                continue
-            if re.match(r"^(です|でした|でしょう|だ|だった)$", acc):
-                j += 1
-                continue
-            if deinflect(candidate):
-                best_end = j
-                merged = candidate
+            if not _can_absorb_tail(seg.text, nxt.text):
+                break
+            candidate = merged + nxt.text
+            if not deinflect(candidate):
+                break
+            merged = candidate
+            j += 1
+        out.append(JaSegment(merged, True))
+        i = j
+    return out
+
+
+def segment_words(text: str) -> list[JaSegment]:
+    """Segment Japanese text and re-join conjugation tails into lookup words.
+
+    With fugashi/UniDic metadata the merge is grammar-aware, so a sentence such as
+    あなたはもういらない segments as あなた / は / もう / いらない instead of being
+    swallowed into one long token.
+    """
+    segs = raw_segments(text)
+    if not segs:
+        return []
+    if not any(seg.pos1 for seg in segs):
+        return _segment_words_without_features(segs)
+
+    out: list[JaSegment] = []
+    i = 0
+    while i < len(segs):
+        seg = segs[i]
+        if not seg.word or seg.pos1 not in _INFLECTING_POS:
+            out.append(seg)
+            i += 1
+            continue
+
+        merged = seg.text
+        last = seg
+        j = i + 1
+        while j < len(segs):
+            nxt = segs[j]
+            if len(merged) + len(nxt.text) > ABSORB_MAX_CHARS or (j - i + 1) > ABSORB_MAX_PARTS:
+                break
+            if not _can_attach_tail(last, nxt):
+                break
+            merged += nxt.text
+            last = nxt
             j += 1
 
-        out.append(JaSegment(merged, True))
-        i = best_end + 1
+        if j == i + 1:
+            out.append(seg)
+            i += 1
+        else:
+            out.append(JaSegment(merged, True, seg.pos1, seg.pos2, last.conj_form))
+            i = j
     return out
 
 

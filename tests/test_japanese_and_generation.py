@@ -177,6 +177,30 @@ def test_japanese_tokenizer_and_saved_phrases():
     assert runs == [[0, 1]]
 
 
+def test_japanese_segmentation_keeps_sentence_words_apart():
+    # Regression: kana tail merging used to swallow whole sentences into one token.
+    words = [t.normalized for t in tokenize_text("あなたはもういらない", "ja") if t.kind == "word"]
+    assert words == ["あなた", "は", "もう", "いらない"]
+
+    words = [t.normalized for t in tokenize_text("何をしているんですか", "ja") if t.kind == "word"]
+    assert words == ["何", "を", "している", "ん", "です", "か"]
+
+    words = [t.normalized for t in tokenize_text("行ったことがない", "ja") if t.kind == "word"]
+    assert words == ["行った", "こと", "が", "ない"]
+
+    # Real conjugation tails still re-join into one lookup word.
+    for text, expected in [
+        ("食べました", "食べました"),
+        ("使っています", "使っています"),
+        ("帰らなければ", "帰らなければ"),
+        ("高くない", "高くない"),
+        ("しなければならない", "しなければ|ならない"),
+        ("学生だった", "学生|だった"),
+    ]:
+        words = [t.normalized for t in tokenize_text(text, "ja") if t.kind == "word"]
+        assert "|".join(words) == expected
+
+
 def test_japanese_grammar_glossary():
     hit = ja.lookup_glossary("は")
     assert hit is not None and hit["pos"] == "助词"
