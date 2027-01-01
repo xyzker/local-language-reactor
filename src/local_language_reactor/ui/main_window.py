@@ -2691,6 +2691,7 @@ class MainWindow(QMainWindow):
             self._sub_dialog.seek_video_ms_requested.connect(self._seek_from_studio)
             self._sub_dialog.generated_subtitle_ready.connect(self._on_generated_subtitle_ready)
             self._sub_dialog.generation_settings_changed.connect(self._on_generation_settings_changed)
+            self._sub_dialog.search_language_changed.connect(self._on_search_language_changed)
             self._sub_dialog.open_ai_settings_requested.connect(
                 lambda: self.open_settings_dialog(3)
             )
@@ -2717,6 +2718,14 @@ class MainWindow(QMainWindow):
             return
         self.load_external_subtitle(path, source="generated", language=language)
         self._maybe_enable_bilingual_cn()
+
+    def _on_search_language_changed(self, language: str) -> None:
+        """Persist the subtitle search language filter chosen in the studio dialog."""
+        lang = str(language or "all").strip().lower()
+        if lang not in ("all", "en", "ja", "zh", "bilingual"):
+            lang = "all"
+        self.settings.subtitle_search_language = lang
+        self.store.save_settings(self.settings)
 
     def _on_generation_settings_changed(self, updated) -> None:
         language = getattr(updated, "whisper_language", "") or ""

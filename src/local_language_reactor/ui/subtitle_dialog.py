@@ -92,6 +92,7 @@ class SubtitleStudioDialog(QDialog):
     lyric_files_downloaded = Signal(list)  # list[Path]
     generated_subtitle_ready = Signal(str, str)  # path, language
     generation_settings_changed = Signal(object)  # AppSettings
+    search_language_changed = Signal(str)  # 上次选择的字幕搜索语种
     local_file_requested = Signal(str)
     track_activate_requested = Signal(int)
     rescan_tracks_requested = Signal()
@@ -126,7 +127,9 @@ class SubtitleStudioDialog(QDialog):
         self._search_results: list[SubtitleSearchResult] = []
         self._last_video_path: str = ""
         self._search_seq: int = 0
-        self._search_lang: str = "all"
+        self._search_lang: str = str(
+            getattr(self._settings, "subtitle_search_language", "all") or "all"
+        )
         self._lyric_results: list[LyricSearchResult] = []
         self._lyric_search_seq: int = 0
         self._orig_cues: list[SubtitleCue] = []
@@ -221,6 +224,9 @@ class SubtitleStudioDialog(QDialog):
         self._lang_combo.addItem("日语 (JA)", "ja")
         self._lang_combo.addItem("中文 / 双语", "zh")
         self._lang_combo.addItem("中英双语 (已验证)", "bilingual")
+        saved_lang_idx = self._lang_combo.findData(self._search_lang)
+        self._lang_combo.setCurrentIndex(saved_lang_idx if saved_lang_idx >= 0 else 0)
+        self._search_lang = str(self._lang_combo.currentData() or "all")
         self._lang_combo.currentIndexChanged.connect(self._on_lang_changed)
 
         self._btn_search = QPushButton("搜索字幕")
@@ -253,6 +259,7 @@ class SubtitleStudioDialog(QDialog):
         self._res_table.setColumnHidden(5, True)
         self._res_table.doubleClicked.connect(lambda _idx: self._download_selected())
         lay.addWidget(self._res_table, 1)
+        self._on_lang_changed()
 
         footer = QHBoxLayout()
         self._save_next_to_video_chk = QCheckBox("保存到视频同目录（下次自动加载）")
@@ -304,6 +311,11 @@ class SubtitleStudioDialog(QDialog):
 
     def _on_lang_changed(self) -> None:
         is_bilingual = self._is_bilingual_mode()
+        lang = str(self._lang_combo.currentData() or "all")
+        if lang != self._search_lang:
+            self._search_lang = lang
+            self._settings.subtitle_search_language = lang
+            self.search_language_changed.emit(lang)
         table = getattr(self, "_res_table", None)
         if table is not None:
             table.setColumnHidden(5, not is_bilingual)

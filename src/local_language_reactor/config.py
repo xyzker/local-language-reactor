@@ -179,6 +179,8 @@ class AppSettings:
     opensubtitles_api_key: str = ""
     assrt_token: str = ""
     subdl_api_key: str = ""
+    # 字幕中心“搜索与下载”上次选择的语种过滤（all / en / ja / zh / bilingual）
+    subtitle_search_language: str = "all"
     last_open_dir: str = ""
     recent_files: list[str] = field(default_factory=list)
 
@@ -204,6 +206,11 @@ class AppSettings:
             elif f_name == "whisper_device":
                 dev = str(val or "auto").strip().lower()
                 kwargs[f_name] = dev if dev in ("auto", "cuda", "cpu") else "auto"
+            elif f_name == "subtitle_search_language":
+                lang = str(val or "all").strip().lower()
+                kwargs[f_name] = (
+                    lang if lang in ("all", "en", "ja", "zh", "bilingual") else "all"
+                )
             elif f_name == "ai_optimize_enabled":
                 kwargs[f_name] = bool(val)
             elif f_name == "ai_optimize_provider":

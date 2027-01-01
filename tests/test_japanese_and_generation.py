@@ -1077,6 +1077,43 @@ def test_generation_language_choice_is_remembered(tmp_path, monkeypatch):
         app.processEvents()
 
 
+def test_subtitle_search_language_choice_is_remembered(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    app = _make_app()
+    from local_language_reactor.config import AppSettings
+    from local_language_reactor.ui.subtitle_dialog import SubtitleStudioDialog
+    from local_language_reactor.ui.main_window import MainWindow
+
+    assert AppSettings.from_dict({"subtitle_search_language": "bogus"}).subtitle_search_language == "all"
+    assert AppSettings.from_dict({"subtitle_search_language": "bilingual"}).subtitle_search_language == "bilingual"
+
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    try:
+        win.open_subtitle_studio(0)
+        dlg = win._sub_dialog
+        dlg._lang_combo.setCurrentIndex(dlg._lang_combo.findData("bilingual"))
+        app.processEvents()
+        assert dlg._search_lang == "bilingual"
+        assert win.settings.subtitle_search_language == "bilingual"
+        assert win.store.load_settings().subtitle_search_language == "bilingual"
+        assert not dlg._res_table.isColumnHidden(5)
+
+        dlg.close()
+        win._sub_dialog = None
+        win.open_subtitle_studio(0)
+        reopened = win._sub_dialog
+        assert reopened is not None
+        assert reopened._lang_combo.currentData() == "bilingual"
+        assert reopened._search_lang == "bilingual"
+        assert reopened._search_status_lbl.text() == SubtitleStudioDialog.BILINGUAL_HINT
+        reopened.close()
+    finally:
+        win.close()
+        app.processEvents()
+
+
 def test_subtitle_generation_keeps_running_after_dialog_closed(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     app = _make_app()
