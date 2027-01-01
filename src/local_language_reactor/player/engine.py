@@ -72,6 +72,7 @@ class MpvVideoWidget(QOpenGLWidget):
         self._is_shutting_down = False
         self._current_path = ""
         self._eof_notified = False
+        self._audio_only = False
 
         # Audio self-healing state (long-pause WASAPI session recovery).
         self._has_audio_track = False
@@ -160,6 +161,12 @@ class MpvVideoWidget(QOpenGLWidget):
             if not bool(val):
                 self._eof_notified = False
                 return
+            # Audio-only files have vid=no, so temporarily setting aid=no (the fallback
+            # re-init path) leaves no selected track and makes mpv report EOF instantly.
+            # Once the track is restored mpv reports eof-reached=false again; ignore the
+            # artificial EOF so it cannot advance to the next song.
+            if self._audio_only and self._reopen_aid_target is not None:
+                return
             if self._current_path and not self._eof_notified:
                 self._eof_notified = True
                 self.playback_ended.emit(self._current_path)
@@ -205,6 +212,7 @@ class MpvVideoWidget(QOpenGLWidget):
             return
         resolved = str(Path(path).resolve())
         self._current_path = resolved
+        self._audio_only = bool(audio_only)
         # Always start the new file with automatic audio-track selection: a lost endpoint or
         # an in-flight re-init may have left aid=no behind (libmpv keeps it across loadfile).
         self._audio_restore_timer.stop()
@@ -335,6 +343,10 @@ class MpvVideoWidget(QOpenGLWidget):
         """Recreate the audio chain so libmpv opens a fresh WASAPI session."""
         if self._is_shutting_down or self._reopen_aid_target is not None or not self._mpv_ready():
             return
+        if self._audio_only and self._reload_audio_output():
+            # ao-reload rebuilds the AO in place; no track switching is needed. This is
+            # important for music: with vid=no, setting aid=no would trigger an instant EOF.
+            return
         try:
             current_aid = self.mpv.aid
         except Exception:
@@ -348,6 +360,17 @@ class MpvVideoWidget(QOpenGLWidget):
                 self._reopen_aid_target = None
                 return
         self._audio_restore_timer.start(AUDIO_AID_RESTORE_DELAY_MS)
+
+    def _reload_audio_output(self) -> bool:
+        """Ask libmpv to rebuild its audio output without touching the track list."""
+        command = getattr(self.mpv, "command", None)
+        if not callable(command):
+            return False
+        try:
+            command("ao-reload")
+            return True
+        except Exception:
+            return False
 
     def _restore_audio_track(self) -> None:
         target = self._reopen_aid_target

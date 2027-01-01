@@ -30,6 +30,7 @@ class _FakeMpv:
         self.audio_device_list = [{"name": "auto"}, {"name": "wasapi/{device}"}]
         self.pause = False
         self.eof_reached = False
+        self.commands: list[tuple] = []
         self.property_handlers: dict[str, list] = {}
         self.event_handlers: dict[str, list] = {}
         self.terminated = False
@@ -67,6 +68,9 @@ class _FakeMpv:
 
     def loadfile(self, _filename: str, **_kwargs) -> None:
         pass
+
+    def command(self, *args) -> None:
+        self.commands.append(args)
 
 
 class _WidgetHarness:
@@ -252,6 +256,60 @@ def test_manual_restart_forces_reinit(monkeypatch) -> None:
         fake.aid_writes.clear()
         harness.widget.restart_audio_output()
         assert fake.aid_writes == []
+    finally:
+        harness.close()
+
+
+def test_audio_only_reinit_uses_ao_reload_without_touching_tracks(monkeypatch) -> None:
+    harness = _WidgetHarness(monkeypatch)
+    fake = harness.fake
+    ended: list[str] = []
+    harness.widget.playback_ended.connect(ended.append, Qt.ConnectionType.DirectConnection)
+    try:
+        harness.widget.load_video("C:/music/song.mp3", audio_only=True)
+        fake.aid_writes.clear()
+        fake.commands.clear()
+
+        harness.widget.restart_audio_output()
+
+        assert fake.commands == [("ao-reload",)]
+        assert fake.aid_writes == []
+        assert harness.widget._reopen_aid_target is None
+        assert ended == []
+    finally:
+        harness.close()
+
+
+def test_audio_only_aid_fallback_ignores_artificial_eof(monkeypatch) -> None:
+    monkeypatch.setattr(engine_mod, "AUDIO_AID_RESTORE_DELAY_MS", 10)
+    harness = _WidgetHarness(monkeypatch)
+    fake = harness.fake
+    ended: list[str] = []
+    harness.widget.playback_ended.connect(ended.append, Qt.ConnectionType.DirectConnection)
+    try:
+        harness.widget.load_video("C:/music/song.mp3", audio_only=True)
+        fake.aid_writes.clear()
+        fake.command = None  # simulate libmpv without ao-reload
+        fake.eof_reached = False
+
+        harness.widget.restart_audio_output()
+        assert fake.aid_writes == ["no"]
+
+        # Disabling the only selected track makes mpv report EOF immediately.
+        fake.eof_reached = True
+        fake.emit_property("eof-reached", True)
+        assert ended == []
+
+        assert harness.wait_for_aid("auto") is True
+        # Restoring the track clears the artificial EOF; the playlist must not advance.
+        fake.eof_reached = False
+        fake.emit_property("eof-reached", False)
+        assert ended == []
+
+        # A real EOF after the re-init still advances the playlist.
+        fake.eof_reached = True
+        fake.emit_property("eof-reached", True)
+        assert ended == [harness.widget._current_path]
     finally:
         harness.close()
 
